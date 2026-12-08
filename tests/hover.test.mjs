@@ -5,6 +5,16 @@ import { JSDOM } from 'jsdom';
 const script = readFileSync('dist/eh-search-tool.user.js', 'utf8');
 const uiKey = 'eh-search-tool:ui:v1';
 const details = '<h1 id="gn">Example gallery</h1><div id="taglist"><table><tr><td class="tc">language:</td><td><div class="gt" id="td_language:chinese"><a id="ta_language:chinese">中文汉化</a></div></td></tr><tr><td class="tc">artist:</td><td><div class="gt" id="td_artist:example_artist">example artist</div></td></tr><tr><td class="tc">parody:</td><td><div class="gt" id="td_parody:original">original</div></td></tr><tr><td class="tc">other:</td><td><div class="gt"><a href="/tag/other:full%20color">汉化全彩</a></div><div class="gt">comic</div></td></tr></table></div><script>throw new Error("must stay inert")</script>';
+const thumbnailDetails = details + `<div id="gdt">
+  <a href="/s/abc/456-1"><img src="/thumbs/wrong-gallery.jpg"></a>
+  <a href="/s/abc/123-1"><img src="/thumbs/1.jpg"></a>
+  <a href="/s/abc/123-1"><img src="/thumbs/duplicate.jpg"></a>
+  <div class="gdtm"><div style="width:60px; height:90px; background-image:url('/thumbs/sprite.jpg'); background-position:-60px 0px">
+    <a href="/s/abc/123-2"><img src="/thumbs/placeholder.gif"></a>
+  </div></div>
+  <a href="/s/abc/123-3"><img data-src="thumbs/3.jpg" src="/thumbs/placeholder.gif"></a>
+  ${[4, 5, 6, 7, 8, 9, 10].map(index => `<a href="/s/abc/123-${index}"><img src="/thumbs/${index}.jpg"></a>`).join('\n')}
+</div>`;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function open(site = 'e-hentai.org', settings = {}, path = '/', html = '<table class="itg"><tr id="first"><td id="thumb">Cover</td><td><a href="/g/123/abcdef/"><span class="glink">First</span></a><span id="inside">Rating</span></td></tr></table><div class="gl1t" id="second"><a href="/g/456/123abc/">Second</a></div>') {
   const dom = new JSDOM('<form><input name="f_search"></form>' + html, { url: 'https://' + site + path, runScripts: 'outside-only' });
@@ -14,7 +24,10 @@ function open(site = 'e-hentai.org', settings = {}, path = '/', html = '<table c
   w.GM_setValue = (key, value) => store.set(key, JSON.parse(JSON.stringify(value)));
   w.setTimeout = (callback, delay) => { const id = ++nextId; timers.set(id, { callback, at: now + delay }); return id; };
   w.clearTimeout = id => timers.delete(id);
-  w.fetch = async (url, options) => { calls.push({ url, ...options }); return { ok: true, url, text: async () => details }; };
+  w.fetch = async (url, options) => {
+    calls.push({ url, ...options });
+    return { ok: true, url, text: async () => new URL(url).pathname.startsWith('/g/123/') ? thumbnailDetails : details };
+  };
   w.eval(script);
   const doc = w.document, tool = doc.getElementById('eh-search-tool').shadowRoot;
   const host = doc.getElementById('eh-gallery-hover'), root = host?.shadowRoot;
@@ -38,6 +51,28 @@ for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': waits one se
     a.root.getElementById('hover-close').click(); assert.equal(a.host.hidden, true);
     a.out('thumb'); a.w.dispatchEvent(new a.w.PageTransitionEvent('pagehide', { persisted: true }));
     a.over('thumb'); await a.tick(1000); assert.equal(a.host.hidden, false, 'Hover survives cached back navigation');
+  } finally { a.dom.window.close(); }
+});
+
+test('homepage thumbnails follow the tags, keep gallery order and reuse the details response', async () => {
+  const a = open('e-hentai.org', { hover: { delay: 0 } });
+  try {
+    a.over('first'); await a.tick(0);
+    const preview = a.root.getElementById('hover-thumbnails');
+    assert.equal(a.root.getElementById('hover-tags').nextElementSibling, preview);
+    const images = preview.querySelector('.thumbnails').children;
+    const [first, second, third] = images;
+    assert.equal(images.length, 9);
+    assert.equal(first.src, 'https://e-hentai.org/thumbs/1.jpg');
+    assert.equal(second.tagName, 'CANVAS'); assert.equal(second.width, 60); assert.equal(second.height, 90);
+    assert.equal(third.src, 'https://e-hentai.org/g/123/abcdef/thumbs/3.jpg');
+    assert.equal(images[8].src, 'https://e-hentai.org/thumbs/9.jpg');
+    a.out('first'); a.over('first'); await a.tick(0);
+    assert.equal(a.calls.length, 1);
+    assert.equal(a.root.querySelectorAll('#hover-thumbnails .thumbnails > *').length, 9);
+    a.out('first'); a.over('second'); await a.tick(0);
+    assert.ok(a.root.querySelector('.tag'));
+    assert.equal(a.root.getElementById('hover-thumbnails'), null);
   } finally { a.dom.window.close(); }
 });
 
@@ -65,7 +100,8 @@ test('settings apply immediately, persist independently, support no groups, and 
     assert.equal(a.root.querySelector('[title="artist:example artist"]'), null); assert.equal(a.root.querySelector('[title="parody:original"]'), null);
     for (const box of a.tool.querySelectorAll('[data-hover-group]:checked')) box.click();
     assert.match(a.root.getElementById('hover-content').textContent, /未选择标签组/);
-    a.out('first'); a.over('second'); await a.tick(200); assert.equal(a.calls.length, 1);
+    assert.ok(a.root.getElementById('hover-thumbnails'));
+    a.out('first'); a.over('second'); await a.tick(200); assert.equal(a.calls.length, 2);
     const saved = a.store.get(uiKey); assert.equal(saved.reader.ahead, 8); assert.equal(saved.comments.collapsed, true); assert.deepEqual(saved.hover.groups, []);
     delay.value = '-1'; delay.dispatchEvent(new a.w.Event('change')); assert.equal(delay.value, '0.2');
     const reopened = open('exhentai.org', saved);

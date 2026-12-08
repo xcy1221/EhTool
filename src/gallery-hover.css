@@ -12,4 +12,7 @@ button:focus-visible { outline:2px solid var(--accent); }
 h3 { margin:0 0 5px; color:var(--muted); font-size:12px; }
 .tags { display:flex; flex-wrap:wrap; gap:5px; }
 .tag { padding:3px 7px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); overflow-wrap:anywhere; max-width:100%; }
+#hover-thumbnails { margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }
+.thumbnails { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); max-width:192px; gap:6px; }
+.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }
 @media(max-width:900px) { :host { top:auto; bottom:12px; } #hover-content { max-height:35vh; max-height:35dvh; } }
