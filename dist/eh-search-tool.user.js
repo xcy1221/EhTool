@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.11
+// @version      0.5.12
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、画廊连续阅读
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -120,7 +120,6 @@ function searchTags(tags, query, namespace = '', favorites = [], view = 'all', r
 }
 
 const STORE = 'eh-search-tool:v1';
-const SITE_THEME = location.hostname === 'exhentai.org' ? 'dark' : 'light';
 const UI_STORE = 'eh-search-tool:ui:v1';
 const READER_DEFAULTS = Object.freeze({ enabled: true, ahead: 5, behind: 3, concurrency: 2, imageRetries: 1, retryInterval: 3, timeout: 15000, maxWidth: 1100, scale: 100, gap: 8, autoMode: 'page', autoInterval: 5, autoSpeed: 40, autoSpeedUnit: 'pixels', autoPageSeconds: 20, autoLoop: false });
 const HOVER_THUMBNAIL_FIELDS = Object.freeze({
@@ -150,7 +149,7 @@ function readUI() {
     thumbnails[key] = boundedNumber(hover?.[key], defaultValue, min, max);
   }
   return {
-    theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : SITE_THEME,
+    theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : 'dark',
     sections: raw?.sections && typeof raw.sections === 'object' ? raw.sections : {},
     comments: { enabled: raw?.comments?.enabled !== false, collapsed: raw?.comments?.collapsed === true },
     hover: {
@@ -359,8 +358,14 @@ function setupGalleryHover(toolRoot, displayName) {
   const style = document.createElement('style'); style.textContent = HOVER_STYLE;
   root.append(style);
   const panel = document.createElement('section'); panel.setAttribute('aria-label', '画廊悬停预览');
-  panel.innerHTML = '<header><h2 id="hover-title">画廊预览</h2><button type="button" id="hover-close" aria-label="关闭画廊预览">×</button></header><div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>';
+  panel.innerHTML = `
+    <header>
+      <div class="gallery-heading"><span class="eyebrow">画廊预览</span><h2 id="hover-title"></h2></div>
+      <button type="button" id="hover-close" aria-label="关闭画廊预览">×</button>
+    </header>
+    <div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>`;
   root.append(panel);
+  const title = root.getElementById('hover-title');
   const content = root.getElementById('hover-content');
   const tagList = root.getElementById('hover-tags');
   function syncTheme() { host.dataset.theme = toolRoot.host.dataset.theme || readUI().theme; }
@@ -370,37 +375,48 @@ function setupGalleryHover(toolRoot, displayName) {
   function place() {
     const list = document.querySelector('.itg');
     const gap = list ? window.innerWidth - list.getBoundingClientRect().right - 24 : 320;
-    host.style.width = `${Math.min(360, Math.max(220, gap < 220 ? 280 : gap))}px`;
+    const bottom = window.innerWidth <= 900 || gap < 220;
+    host.dataset.placement = bottom ? 'bottom' : 'side';
+    host.style.width = `${bottom ? 320 : Math.min(360, gap)}px`;
+  }
+  function setTitle(text) {
+    title.textContent = text;
+    title.title = text;
   }
   function message(text) { tagList.textContent = text; }
   function renderTags(info) {
-    tagList.replaceChildren();
-    let count = 0;
+    const list = document.createElement('dl');
+    list.className = 'gallery-tags';
     for (const namespace of config.groups) {
       const tags = info.tags.filter(tag => tag.namespace === namespace);
       if (!tags.length) continue;
-      const group = document.createElement('div'); group.className = 'tag-group';
-      const heading = document.createElement('h3'); heading.textContent = NAMESPACES[namespace];
-      const chips = document.createElement('div'); chips.className = 'tags';
+      const heading = document.createElement('dt'); heading.textContent = NAMESPACES[namespace];
+      const chips = document.createElement('dd'); chips.className = 'tags';
       for (const tag of tags) {
         const chip = document.createElement('span'); chip.className = 'tag';
-        chip.textContent = displayName(tag); chip.title = tagKey(tag); chips.append(chip); count++;
+        chip.textContent = displayName(tag); chip.title = tagKey(tag); chips.append(chip);
       }
-      group.append(heading, chips); tagList.append(group);
+      list.append(heading, chips);
     }
-    if (!count) message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停标签”中勾选。');
+    if (list.childElementCount) tagList.replaceChildren(list);
+    else message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停预览”中勾选。');
   }
   function render(info) {
-    root.getElementById('hover-title').textContent = info.title;
+    setTitle(info.title);
     renderTags(info);
     renderThumbnails(info.thumbnails);
+  }
+  function updateThumbnailCount(preview) {
+    const count = preview.grid.childElementCount;
+    preview.countLabel.textContent = `${count} 张`;
+    preview.element.hidden = count === 0;
   }
   function createThumbnail({ src, sprite, index }, preview) {
     const label = `第 ${index} 页缩略图`;
     const item = document.createElement(sprite ? 'canvas' : 'img');
     function removeFailedImage() {
       item.remove();
-      preview.element.hidden = !preview.grid.childElementCount;
+      updateThumbnailCount(preview);
     }
     if (!sprite) {
       item.decoding = 'async';
@@ -433,11 +449,14 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!thumbnails.length) return;
     if (!thumbnailPreview) {
       const element = document.createElement('div'); element.id = 'hover-thumbnails';
-      const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
+      const header = document.createElement('div'); header.className = 'thumbnail-heading';
+      const heading = document.createElement('h3'); heading.textContent = '首页缩略图';
+      const countLabel = document.createElement('span'); countLabel.id = 'hover-thumbnail-count';
+      header.append(heading, countLabel);
       const grid = document.createElement('div'); grid.className = 'thumbnails';
-      element.append(heading, grid);
+      element.append(header, grid);
       content.append(element);
-      thumbnailPreview = { element, grid, items: [], sprites: new Map(), next: 0, timer: null };
+      thumbnailPreview = { element, grid, countLabel, items: [], sprites: new Map(), next: 0, timer: null };
     }
     const preview = thumbnailPreview;
     const { thumbnailRows, thumbnailColumns, thumbnailWidth } = config;
@@ -451,7 +470,7 @@ function setupGalleryHover(toolRoot, displayName) {
       preview.items.push(entry);
       preview.grid.append(entry.item);
     }
-    preview.element.hidden = !preview.grid.childElementCount;
+    updateThumbnailCount(preview);
     if (preview.timer === null) startThumbnails(preview);
   }
   function hide() {
@@ -484,7 +503,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (ticket !== revision || !gallery.element.isConnected) return;
     place(); host.hidden = false; current = null;
     content.scrollTop = 0;
-    root.getElementById('hover-title').textContent = gallery.title;
+    setTitle(gallery.title);
     if (cache.has(gallery.url)) {
       current = cache.get(gallery.url); cache.delete(gallery.url); cache.set(gallery.url, current); render(current); return;
     }
@@ -651,12 +670,56 @@ function setupContinuousReader() {
   function start() {
     try { initial = parseReaderPage(document, location.href); } catch {}
     host.classList.remove('inactive');
-    root.innerHTML = '<style>' + READER_STYLE + '</style>' +
-      '<header><strong>连续阅读</strong><span id="reader-progress" role="status"></span><a id="reader-gallery">画廊</a><button id="reader-theme"></button>' +
-      '<button id="reader-auto-toggle" aria-pressed="false">自动翻页</button>' +
-      '<details data-section="reader-settings"><summary>设置</summary><div class="reader-settings"><h3>自动翻页</h3><label>翻页方式<select id="reader-auto-mode"><option value="page">整页翻页</option><option value="smooth">平滑翻页</option></select></label><label>自动循环画廊<input id="reader-auto-loop" type="checkbox"></label><label id="reader-auto-interval-label">翻页 / 循环间隔（秒）<input id="reader-auto-interval" type="number" min="1" max="300"></label><label id="reader-auto-speed-unit-label">速度单位<select id="reader-auto-speed-unit"><option value="pixels">像素/秒</option><option value="seconds">秒/页</option></select></label><label id="reader-auto-speed-label">速度（像素/秒）<input id="reader-auto-speed" type="number" min="10" max="1000"></label><label id="reader-auto-page-seconds-label">速度（秒/页）<input id="reader-auto-page-seconds" type="number" min="1" max="300"></label><p class="reader-hint">整页逐张贴顶；平滑“秒/页”按一屏计。开启循环后，到末尾等待上述间隔再回首图；关闭则停止。手动操作或切到后台暂停。</p>' +
-      '<h3>图片与缓存</h3><label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label><label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label><label>最大宽度<input id="reader-width" type="number" min="320" max="2400" step="10"></label><label>显示比例（%）<input id="reader-scale" type="number" min="25" max="200" step="5"></label><p class="reader-hint">相对适配宽度缩放，仅调整图片；放大后可横向滚动。末尾预加载会接续首部，共用上述张数。</p><label>图片间距<input id="reader-gap" type="number" min="0" max="40"></label><label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label><label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label><p class="reader-hint">0 次关闭自动重试；手动重试立即执行。</p><p id="reader-status" role="status"></p></div></details>' +
-      '<button id="reader-close">返回原页</button></header><main id="reader-scroll" tabindex="0" aria-label="纵向连续阅读"><div id="reader-pages"></div></main>';
+    root.innerHTML = `<style>${READER_STYLE}</style>
+      <header class="reader-bar">
+        <div class="reader-heading">
+          <a id="reader-gallery">‹ 画廊</a>
+          <h1>连续阅读</h1><span id="reader-progress" role="status"></span>
+        </div>
+        <div class="reader-actions">
+          <div class="reader-pagination" role="group" aria-label="逐页浏览">
+            <button id="reader-prev" type="button" aria-label="上一页" title="上一页" disabled>‹</button>
+            <button id="reader-next" type="button" aria-label="下一页" title="下一页" disabled>›</button>
+          </div>
+          <button id="reader-auto-toggle" type="button" aria-pressed="false">自动翻页</button>
+          <details data-section="reader-settings">
+            <summary aria-controls="reader-settings">阅读设置</summary>
+            <aside id="reader-settings" class="reader-settings" aria-labelledby="reader-settings-title">
+              <h2 id="reader-settings-title">阅读设置</h2>
+              <section>
+                <h3>自动翻页</h3>
+                <label>翻页方式<select id="reader-auto-mode"><option value="page">整页翻页</option><option value="smooth">平滑翻页</option></select></label>
+                <label>自动循环画廊<input id="reader-auto-loop" type="checkbox"></label>
+                <label id="reader-auto-interval-label">翻页 / 循环间隔（秒）<input id="reader-auto-interval" type="number" min="1" max="300"></label>
+                <label id="reader-auto-speed-unit-label">速度单位<select id="reader-auto-speed-unit"><option value="pixels">像素/秒</option><option value="seconds">秒/页</option></select></label>
+                <label id="reader-auto-speed-label">速度（像素/秒）<input id="reader-auto-speed" type="number" min="10" max="1000"></label>
+                <label id="reader-auto-page-seconds-label">速度（秒/页）<input id="reader-auto-page-seconds" type="number" min="1" max="300"></label>
+                <p class="reader-hint">整页逐张贴顶，平滑翻页按一屏计算秒数。开启循环后，到末尾等待上述间隔再回首图。手动操作或切到后台时暂停。</p>
+              </section>
+              <section>
+                <h3>图片与缓存</h3>
+                <label>显示比例（%）<input id="reader-scale" type="number" min="25" max="200"></label>
+                <input id="reader-scale-slider" type="range" min="25" max="200" aria-label="调整图片显示比例">
+                <label>最大宽度<input id="reader-width" type="number" min="320" max="2400" step="10"></label>
+                <label>图片间距<input id="reader-gap" type="number" min="0" max="40"></label>
+                <label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label>
+                <label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label>
+                <p class="reader-hint">图片可按适配宽度缩放，放大后可横向滚动。末尾预加载从首图接续，共用上述张数。</p>
+              </section>
+              <section>
+                <h3>加载重试</h3>
+                <label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label>
+                <label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label>
+                <p class="reader-hint">0 次关闭自动重试。手动重试立即执行。</p>
+              </section>
+              <p id="reader-status" role="status"></p>
+            </aside>
+          </details>
+          <button id="reader-theme" type="button"></button>
+          <button id="reader-close" type="button">返回原页</button>
+        </div>
+      </header>
+      <main id="reader-scroll" tabindex="0" aria-label="纵向连续阅读"><div id="reader-pages"></div></main>`;
     const $ = id => root.getElementById(id);
     const scroll = $('reader-scroll'), list = $('reader-pages');
     const gallery = $('reader-gallery');
@@ -671,7 +734,7 @@ function setupContinuousReader() {
     let bounds = readerBounds(initial.index, initial.index, direction, config, total);
     let windowIndices = readerWindow(initial.index, initial.index, direction, config, total);
     const records = new Map(), tasks = new Map();
-    let viewAnchor = null, viewWidth = scroll.clientWidth;
+    let viewAnchor = null, viewWidth = scroll.clientWidth, viewCenter = 0.5;
     function ordered() { return [...records.values()].sort((a, b) => a.index - b.index); }
     function inside(index) { return windowIndices.has(index); }
     function visible() {
@@ -878,6 +941,7 @@ function setupContinuousReader() {
       const anchorRect = records.get(range.first)?.element.getBoundingClientRect();
       if (anchorRect?.height) viewAnchor = { index: range.first, fraction: (scroll.getBoundingClientRect().top - anchorRect.top) / anchorRect.height };
       viewWidth = scroll.clientWidth;
+      viewCenter = (scroll.scrollLeft + viewWidth / 2) / (scroll.scrollWidth || 1);
       // Automatic reading needs a next image even when manual preloading is disabled.
       const loadingConfig = autoRunning ? { ...config, ahead: Math.max(1, config.ahead) } : config;
       bounds = readerBounds(range.first, range.last, direction, loadingConfig, total);
@@ -885,6 +949,8 @@ function setupContinuousReader() {
       host.dataset.direction = direction > 0 ? 'down' : 'up';
       host.dataset.first = bounds.first; host.dataset.last = bounds.last;
       $('reader-progress').textContent = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
+      $('reader-prev').disabled = !adjacentPage(range.first, -1);
+      $('reader-next').disabled = !adjacentPage(range.first, 1);
       neighbors();
       for (const [index, task] of tasks) if (!inside(index)) { task.cancel(); tasks.delete(index); }
       for (const record of records.values()) if (!inside(record.index)) {
@@ -1003,6 +1069,25 @@ function setupContinuousReader() {
       if (Math.abs(delta) > 1) direction = delta > 0 ? 1 : -1;
       lastTop = scroll.scrollTop; schedule();
     }
+    function adjacentPage(index, step) {
+      const adjacentIndex = index + step;
+      const current = records.get(index);
+      const url = records.get(adjacentIndex)?.url || (step === -1 ? current?.info?.prev : current?.info?.next);
+      return url ? { index: adjacentIndex, url } : null;
+    }
+    function goToAdjacentPage(step) {
+      const adjacent = adjacentPage(visible().first, step);
+      if (!adjacent) return;
+      onManualScroll();
+      const page = add(adjacent.index, adjacent.url);
+      if (!page.element.isConnected) mount(page);
+      if (!page.element.isConnected) return;
+      const distance = page.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      scroll.scrollBy({ top: distance, behavior: 'auto' });
+      onScroll();
+    }
+    $('reader-prev').addEventListener('click', () => goToAdjacentPage(-1));
+    $('reader-next').addEventListener('click', () => goToAdjacentPage(1));
     function onKey(event) {
       const target = event.composedPath()[0];
       if (event.ctrlKey || event.metaKey || event.altKey || target?.matches?.('input, select, textarea, button, summary, a') || target?.isContentEditable) return;
@@ -1015,9 +1100,7 @@ function setupContinuousReader() {
       else if (key === 'home') amount = -scroll.scrollTop;
       else if (key === 'end') amount = scroll.scrollHeight;
       else if (['arrowleft', 'arrowright', 'a', 'd'].includes(key)) {
-        const index = visible().first + (['arrowleft', 'a'].includes(key) ? -1 : 1);
-        const page = records.get(index);
-        if (page) amount = page.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        goToAdjacentPage(['arrowleft', 'a'].includes(key) ? -1 : 1);
       } else if (key === 'r') {
         const record = records.get(visible().first);
         if (record) retryRecord(record);
@@ -1044,6 +1127,7 @@ function setupContinuousReader() {
     function onResize() {
       resetAutoClock();
       const saved = viewAnchor, widthChanged = scroll.clientWidth !== viewWidth;
+      host.style.setProperty('--reader-panel-height', `${Math.max(0, scroll.clientHeight - 12)}px`);
       applyConfig();
       const page = saved && records.get(saved.index)?.element;
       if (widthChanged && page) {
@@ -1051,6 +1135,7 @@ function setupContinuousReader() {
         scroll.scrollTop += rect.top - scroll.getBoundingClientRect().top + saved.fraction * rect.height;
         lastTop = scroll.scrollTop;
       }
+      if (widthChanged) scroll.scrollLeft = viewCenter * scroll.scrollWidth - scroll.clientWidth / 2;
       viewWidth = scroll.clientWidth;
     }
     function showAutoMode() {
@@ -1081,6 +1166,13 @@ function setupContinuousReader() {
         } catch { showAutoMode(); $('reader-status').textContent = '无法保存阅读设置。'; }
       });
     }
+    const scaleSlider = $('reader-scale-slider');
+    scaleSlider.value = config.scale;
+    scaleSlider.addEventListener('change', () => {
+      const scale = $('reader-scale');
+      scale.value = scaleSlider.value;
+      scale.dispatchEvent(new Event('change'));
+    });
     for (const [id, key, min, max] of [['reader-ahead', 'ahead', 0, 20], ['reader-behind', 'behind', 0, 20], ['reader-width', 'maxWidth', 320, 2400], ['reader-scale', 'scale', 25, 200], ['reader-gap', 'gap', 0, 40], ['reader-retries', 'imageRetries', 0, 20], ['reader-retry-interval', 'retryInterval', 0, 300], ['reader-auto-interval', 'autoInterval', 1, 300], ['reader-auto-speed', 'autoSpeed', 10, 1000], ['reader-auto-page-seconds', 'autoPageSeconds', 1, 300]]) {
       $(id).value = config[key];
       $(id).addEventListener('change', () => {
@@ -1093,7 +1185,8 @@ function setupContinuousReader() {
           else { resetAutoClock(); applyConfig(key === 'scale' || key === 'maxWidth'); }
           $('reader-status').textContent = '已保存并应用。';
         }
-        catch { $('reader-status').textContent = '无法保存阅读设置。'; }
+        catch { $(id).value = config[key]; $('reader-status').textContent = '无法保存阅读设置。'; }
+        if (key === 'scale') scaleSlider.value = config.scale;
       });
     }
     stop = () => {
@@ -1143,8 +1236,9 @@ function setupGalleryComments() {
     const style = ownerDocument.createElement('style');
     style.textContent = COMMENTS_STYLE;
     const bar = ownerDocument.createElement('div');
-    const label = ownerDocument.createElement('span');
-    label.textContent = '画廊评论';
+    bar.className = 'comments-bar';
+    const label = ownerDocument.createElement('h2');
+    label.textContent = '评论';
     const toggle = ownerDocument.createElement('button');
     toggle.type = 'button';
     toggle.id = 'comments-toggle';
@@ -1162,7 +1256,7 @@ function setupGalleryComments() {
         if (original.display) comments.style.setProperty('display', original.display, original.priority);
         else comments.style.removeProperty('display');
       }
-      toggle.textContent = collapsed ? '展开评论区' : '收起评论区';
+      toggle.textContent = collapsed ? '展开评论' : '收起评论';
       toggle.setAttribute('aria-expanded', String(!collapsed));
     }
     toggle.addEventListener('click', () => { collapsed = !collapsed; render(); });
@@ -1176,15 +1270,16 @@ function setupGalleryComments() {
   setTimeout(() => observer.disconnect(), 10000);
 }
 
-const STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; left:12px; top:72px; width:540px; max-width:calc(100vw - 24px); z-index:2147482000; display:block; color:var(--text); font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; pointer-events:none; }\n* { box-sizing:border-box; }\n[hidden] { display:none !important; }\nsection { display:flex; flex-direction:column; max-height:calc(100vh - 88px); max-height:calc(100dvh - 88px); background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 8px 32px var(--shadow); overflow:hidden; pointer-events:auto; }\nheader { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:14px 16px; background:var(--subtle); border-bottom:1px solid var(--border); flex-shrink:0; }\nh2 { font-size:19px; margin:0; font-weight:650; }\nh3 { font-size:13px; margin:0; } h3 span { color:var(--muted); margin-left:5px; }\n#body { padding:14px 16px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; min-height:0; }\nbutton, input, select, textarea { font:inherit; }\nbutton, .file-button { color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:7px 9px; cursor:pointer; line-height:1.4; }\nbutton:hover, .file-button:hover { background:var(--hover); border-color:var(--accent-hover); }\nbutton:disabled { opacity:.5; cursor:default; }\nbutton:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .file-button:focus-within { outline:2px solid var(--accent); outline-offset:2px; }\ninput:not([type=checkbox]):not([type=file]), select, textarea { width:100%; min-width:0; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:7px 9px; min-height:34px; }\ninput[type=checkbox] { accent-color:var(--accent); }\nlabel { display:block; min-width:0; font-size:11px; color:var(--muted); } label input, label select { margin-top:4px; }\n.block-title { margin-bottom:9px; } .native-filters { display:flex; align-items:end; gap:10px; margin-bottom:18px; }\nfieldset { border:0; padding:0; margin:0; min-width:0; flex:1; } legend { padding:0; font-size:11px; color:var(--muted); }\n.native-filters > label { width:84px; flex-shrink:0; } .range { display:flex; align-items:center; gap:5px; } .range label { flex:1; font-size:0; } .range input { font-size:12px; } .range span { color:var(--muted); padding-top:4px; }\n.toolbar { display:flex; gap:8px; align-items:end; } .grow { flex:1; min-width:0; } .toolbar > label:not(.grow) { width:100px; }\n.tabs { display:flex; gap:6px; margin:0 0 10px; } .tabs button { flex:1; font-size:12px; padding:7px; }\n.tabs button[aria-pressed=true] { color:var(--accent); background:var(--hover); border-color:var(--accent-hover); font-weight:600; }\n.exact { display:flex; align-items:center; gap:6px; margin-top:10px; } .exact input { margin:0; }\n.list-meta, .query-head { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--muted); font-size:10px; margin:10px 0 6px; }\n.tag-purpose { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:10px; font-size:11px; color:var(--muted); }\n.tag-purpose button { font-size:11px; padding:5px 9px; }\n[data-add-mode=include] { color:var(--include); border-color:var(--include-border); }\n[data-add-mode=exclude] { color:var(--exclude); border-color:var(--exclude-border); }\n[data-add-mode=or] { color:var(--or); border-color:var(--or-border); }\n[data-add-mode=include][aria-pressed=true] { background:var(--include-solid); color:var(--on-accent); border-color:var(--include-solid); }\n[data-add-mode=exclude][aria-pressed=true] { background:var(--exclude-solid); color:var(--on-accent); border-color:var(--exclude-solid); }\n[data-add-mode=or][aria-pressed=true] { background:var(--or); color:var(--on-accent); border-color:var(--or); }\n#results { display:flex; flex-wrap:wrap; align-content:flex-start; gap:6px; max-height:190px; overflow-y:auto; scrollbar-width:thin; padding:2px; }\n.tag-row { border:1px solid var(--border); border-radius:6px; min-width:0; max-width:100%; padding:5px 10px; background:var(--surface); font-size:12px; overflow-wrap:anywhere; }\n.tag-row.include { border-color:var(--include-border); color:var(--include); background:var(--include-bg); }\n.tag-row.exclude { border-color:var(--exclude-border); color:var(--exclude); background:var(--exclude-bg); }\n.tag-row.or { border-color:var(--or-border); color:var(--or); background:var(--or-bg); }\n.more { text-align:center; } .more button { margin-top:6px; padding:3px 10px; font-size:11px; }\n.selection-title { display:flex; align-items:center; justify-content:space-between; margin-top:15px; border-top:1px solid var(--border); padding-top:12px; }\n.selection-title button { padding:3px 7px; font-size:10px; }\n#selected { margin-top:8px; } .selected-group { border-left:3px solid var(--include-border); background:var(--include-bg); border-radius:4px; padding:8px; margin-top:6px; }\n.selected-group > strong { color:var(--include); font-size:12px; } .selected-group .hint { margin:2px 0 5px; font-size:10px; }\n.selected-group.exclude { border-color:var(--exclude-border); background:var(--exclude-bg); } .selected-group.exclude > strong { color:var(--exclude); }\n.selected-group.or { border-color:var(--or-border); background:var(--or-bg); } .selected-group.or > strong { color:var(--or); }\n.chip { display:flex; align-items:center; gap:4px; margin-top:4px; min-width:0; background:var(--surface); border-radius:4px; padding:4px 5px; }\n.selected-name { flex:1; min-width:0; overflow-wrap:anywhere; font-size:12px; }\n.chip button { padding:3px 5px; font-size:10px; border-color:transparent; background:transparent; flex-shrink:0; }\n.chip .to-include { color:var(--include); } .chip .to-exclude { color:var(--exclude); } .chip .to-or { color:var(--or); }\n.keywords { margin-top:12px; }\n#query { font:11px/1.6 ui-monospace,Consolas,monospace; background:var(--subtle); resize:vertical; min-height:54px; }\n.small-actions { display:flex; gap:7px; margin-top:8px; } .small-actions button { font-size:11px; padding:5px 7px; }\nfooter { padding:11px 16px; border-top:1px solid var(--border); background:var(--subtle); flex-shrink:0; }\n.search-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }\n.search-actions button { width:100%; }\nbutton.primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); font-weight:600; } button.primary:hover { background:var(--accent-hover); }\n.hint { font-size:10px; color:var(--muted); margin:4px 0; }\n.empty { color:var(--muted); font-size:11px; margin:8px 0; }\ndetails { margin-top:12px; border-top:1px solid var(--border); padding-top:8px; }\nsummary { cursor:pointer; color:var(--muted); font-size:11px; padding:3px 0; }\n.manual { display:flex; align-items:end; flex-wrap:wrap; gap:7px; margin-top:9px; } .manual .grow { flex-basis:100%; }\n.preset-row { display:flex; align-items:end; gap:7px; margin-top:9px; } .preset-row button { font-size:11px; }\n.preset { display:inline-flex; margin:7px 5px 0 0; } .preset button { padding:5px 7px; font-size:11px; }\n.dictionary { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; } .dictionary > div { width:100%; }\n.dictionary strong { font-size:11px; } .dictionary button, .file-button { font-size:11px; }\n.file-button { position:relative; overflow:hidden; } .file-button input { position:absolute; opacity:0; inset:0; width:100%; cursor:pointer; }\na { color:var(--include); font-size:10px; }\n#status { margin:5px 0 0; font-size:11px; color:var(--include); overflow-wrap:anywhere; }\n.error, #status.error { color:var(--exclude); }\n#launcher { pointer-events:auto; padding:10px 12px; background:var(--accent); color:var(--on-accent); border-color:var(--accent); box-shadow:0 4px 16px var(--shadow); }\n@media(max-width:600px) { :host { top:12px; } section { max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px); } }\n\n.header-actions { display:flex; gap:6px; flex-shrink:0; }\n.block { margin:0 0 12px; border:1px solid var(--border); border-radius:7px; padding:0; }\n.block > summary { padding:9px 10px; color:var(--text); font-size:12px; font-weight:600; background:var(--subtle); border-radius:6px; }\n.block > summary span { color:var(--muted); font-size:11px; font-weight:400; margin-left:8px; }\n.block-content { padding:10px; }\n.block-content > details:first-child { margin-top:0; }\n.native-filters { margin-bottom:0; }\n.selection-title { margin-top:0; border:0; padding-top:0; }\n.reading-options { display:flex; gap:10px; margin-top:10px; }\n.reading-options label { flex:1; }\n@media(max-width:420px) { header { padding:10px; gap:6px; } header .hint { max-width:140px; } #body { padding:10px; } footer { padding:10px; } }\n\n#hover-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:10px; }\n#hover-groups legend { margin-bottom:4px; }\n#hover-delay { max-width:120px; }\n";
-const READER_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; inset:0; z-index:2147481000; display:flex; flex-direction:column; background:var(--subtle); color:var(--text); font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left; }\n:host(.inactive) { inset:auto auto 12px 12px; background:transparent; }\n* { box-sizing:border-box; } [hidden] { display:none !important; }\nheader { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; background:var(--surface); border-bottom:1px solid var(--border); flex-shrink:0; }\n#reader-progress { flex:1; color:var(--muted); white-space:nowrap; }\nbutton, summary, input, select { font:inherit; }\nbutton, summary { border:1px solid var(--border); border-radius:5px; background:var(--surface); color:var(--text); padding:5px 9px; cursor:pointer; }\nbutton:hover, summary:hover { background:var(--hover); }\nbutton:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }\n#reader-auto-toggle[aria-pressed=\"true\"] { background:var(--hover); border-color:var(--accent); }\na { color:var(--text); }\ndetails > summary { list-style:none; } details { position:relative; }\n.reader-settings { position:absolute; top:38px; right:0; width:270px; max-height:calc(100dvh - 64px); overflow-y:auto; max-width:calc(100vw - 24px); padding:12px; background:var(--surface); border:1px solid var(--border); border-radius:7px; box-shadow:0 4px 20px var(--shadow); z-index:2; }\n.reader-settings label { display:flex; justify-content:space-between; align-items:center; margin:6px 0; gap:8px; }\n.reader-settings input, .reader-settings select { width:96px; min-width:0; background:var(--subtle); color:var(--text); border:1px solid var(--border); padding:5px; border-radius:4px; }\n.reader-settings input[type=\"checkbox\"] { width:auto; }\n.reader-settings h3 { font-size:13px; margin:12px 0 6px; } .reader-settings h3:first-child { margin-top:0; }\n#reader-status { color:var(--muted); margin:5px 0 0; font-size:12px; }\n#reader-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; overflow-anchor:none; }\n#reader-pages { display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; padding:8px 0; min-height:100%; overflow-anchor:none; }\nfigure { position:relative; flex-shrink:0; max-width:100%; margin:0; background:var(--surface); overflow:hidden; overflow-anchor:none; }\nfigure > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }\nfigcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; color:var(--muted); background:var(--surface); font-size:11px; opacity:.8; z-index:1; pointer-events:none; }\n.placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:20px; color:var(--muted); text-align:center; }\n@media(max-width:480px) { header { padding:6px; gap:5px; } header strong { display:none; } button,summary { padding:5px 7px; font-size:12px; } .reader-settings { position:fixed; top:48px; right:8px; } }\n\n.reader-hint { color:var(--muted); font-size:12px; margin:8px 0; }\n";
-const COMMENTS_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { display:block; margin:12px auto; max-width:100%; font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; }\ndiv { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; background:var(--subtle); color:var(--text); border:1px solid var(--border); border-radius:7px; }\nbutton { font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:6px 10px; cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--accent-hover); }\nbutton:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }\n";
-const HOVER_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; right:12px; top:72px; width:320px; max-width:calc(100vw - 24px); z-index:2147482001; color:var(--text); font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection { background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 8px 32px var(--shadow); overflow:hidden; }\nheader { display:flex; align-items:start; gap:8px; padding:12px; background:var(--subtle); border-bottom:1px solid var(--border); }\nh2 { flex:1; min-width:0; margin:0; font-size:14px; overflow-wrap:anywhere; }\nbutton { flex-shrink:0; font:inherit; color:var(--text); border:1px solid var(--border); border-radius:5px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); }\nbutton:focus-visible { outline:2px solid var(--accent); }\n#hover-content { padding:12px; overflow-y:auto; max-height:calc(100vh - 190px); max-height:calc(100dvh - 190px); scrollbar-width:thin; }\n.tag-group + .tag-group { margin-top:12px; }\nh3 { margin:0 0 5px; color:var(--muted); font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:5px; }\n.tag { padding:3px 7px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); overflow-wrap:anywhere; max-width:100%; }\n#hover-thumbnails { margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }\n.thumbnails { display:grid; grid-template-columns:repeat(var(--thumbnail-columns), minmax(0, 1fr)); gap:6px; max-width:calc(var(--thumbnail-columns) * (var(--thumbnail-width) + 6px) - 6px); }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n@media(max-width:900px) { :host { top:auto; bottom:12px; } #hover-content { max-height:35vh; max-height:35dvh; } }\n";
+const STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  position: fixed;\n  left: 12px;\n  top: 72px;\n  width: 540px;\n  max-width: calc(100vw - 24px);\n  z-index: 2147482000;\n  color: var(--text);\n  font: 13px/1.55 system-ui, \"Microsoft YaHei\", \"PingFang SC\", sans-serif;\n  text-align: left;\n  pointer-events: none;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\n.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }\n#tool-panel {\n  display: flex;\n  flex-direction: column;\n  max-height: calc(100vh - 88px);\n  max-height: calc(100dvh - 88px);\n  background: var(--surface);\n  border: 1px solid var(--border);\n  border-radius: 12px;\n  box-shadow: 0 6px 16px var(--shadow);\n  overflow: hidden;\n  pointer-events: auto;\n}\nheader, .brand, .header-actions { display: flex; align-items: center; gap: 7px; }\nheader { justify-content: space-between; gap: 10px; padding: 11px 15px 8px; flex-shrink: 0; }\n.brand-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none; }\n.brand-icon svg { display: block; width: 100%; height: 100%; }\nh2, h3, p { margin: 0; }\nh2 { font-size: 20px; font-weight: 720; letter-spacing: -.035em; }\nh3 { font-size: 14px; font-weight: 700; }\n.header-actions { flex-shrink: 0; }\n#body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n.tool-body { display: grid; gap: 10px; padding: 14px 15px; }\n.tool-nav { display: flex; flex: none; gap: 16px; padding: 0 15px; border-bottom: 1px solid var(--border); }\n\nbutton, input, select, textarea { color: inherit; font: inherit; min-width: 0; }\nbutton, .file-button {\n  color: var(--text);\n  background: var(--surface);\n  border: 1px solid var(--border);\n  border-radius: 8px;\n  min-height: 34px;\n  padding: 6px 11px;\n  cursor: pointer;\n  line-height: 1.35;\n}\nbutton:hover, .file-button:hover { border-color: var(--focus); background: var(--subtle); }\nbutton:disabled { opacity: .5; cursor: default; }\nbutton:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .file-button:focus-within {\n  outline: 2px solid var(--focus);\n  outline-offset: 2px;\n}\nbutton[aria-pressed=true] { background: var(--selection); border-color: var(--selection-border); color: var(--focus); font-weight: 680; }\nbutton.quiet { background: transparent; border-color: transparent; color: var(--muted); }\nbutton.quiet:hover { background: var(--subtle); color: var(--text); }\nbutton.primary, #launcher { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 650; }\nbutton.primary:hover, #launcher:hover { background: var(--accent-hover); border-color: var(--accent-hover); }\n#launcher { pointer-events: auto; padding: 10px 12px; box-shadow: 0 4px 16px var(--shadow); }\n.tool-nav button, .tool-nav button[aria-pressed=true] {\n  border: 0;\n  border-bottom: 2px solid transparent;\n  border-radius: 0;\n  background: transparent;\n  padding: 7px 2px 9px;\n}\n.tool-nav button[aria-pressed=true] { border-bottom-color: var(--focus); }\n\nlabel { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }\ninput:not([type=checkbox]):not([type=file]), select, textarea {\n  width: 100%;\n  min-height: 37px;\n  border: 1px solid var(--border);\n  border-radius: 8px;\n  padding: 7px 9px;\n  color: var(--text);\n  background: var(--surface);\n}\ninput::placeholder { color: var(--muted); opacity: 1; }\ninput:disabled { opacity: .55; }\ninput[type=checkbox] { flex: none; margin: 0; accent-color: var(--accent); }\nfieldset { border: 0; margin: 0; padding: 0; min-width: 0; }\n.grow { flex: 1; min-width: 0; }\n.hint, .empty { color: var(--muted); font-size: 12px; }\n.hint { margin-top: 6px; }\n.empty { margin: 2px 0; }\na { color: var(--focus); font-size: 12px; overflow-wrap: anywhere; }\n.error, #status.error { color: var(--exclude); }\n\nsummary { cursor: pointer; width: fit-content; max-width: 100%; min-height: 28px; padding: 3px 0; color: var(--muted); font-weight: 600; }\n.tag-choice, .picked { position: relative; min-width: 0; }\n.tag-choice > summary, .picked > summary { min-height: 32px; color: var(--text); font-weight: 700; font-size: 14px; }\n.tabs { position: absolute; right: 0; top: 0; display: flex; gap: 4px; }\n.tabs button { min-height: 30px; padding: 4px 9px; }\n.tag-inputs, .manual, .preset-row { display: flex; gap: 8px; align-items: end; min-width: 0; }\n.tag-inputs { margin-top: 5px; }\n.tag-inputs > label:not(.grow) { width: min(32%, 134px); }\n.tag-purpose, #results, .small-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }\n.tag-purpose { margin: 8px 0; }\n.tag-purpose > span { color: var(--muted); font-size: 12px; }\n.tag-purpose button, .tag-row { min-height: 29px; padding: 4px 8px; }\n[data-add-mode=include][aria-pressed=true], .tag-row.include { color: var(--include); background: var(--include-bg); border-color: var(--include-border); }\n[data-add-mode=exclude][aria-pressed=true], .tag-row.exclude { color: var(--exclude); background: var(--exclude-bg); border-color: var(--exclude-border); }\n[data-add-mode=or][aria-pressed=true], .tag-row.or { color: var(--or); background: var(--or-bg); border-color: var(--or-border); }\n#results { align-content: flex-start; max-height: 172px; overflow-y: auto; scrollbar-width: thin; padding: 3px; margin-inline: -3px; }\n.tag-row { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; }\n#more { min-height: 29px; padding: 4px 8px; margin-top: 6px; font-size: 12px; }\n.disclosure { border-bottom: 1px solid var(--border); padding-bottom: 5px; }\n.disclosure[open] > .form-grid, .disclosure[open] > .manual { margin: 5px 0 8px; }\n.tag-choice .disclosure { margin-top: 8px; border-bottom: 0; padding-bottom: 0; }\n.manual { flex-wrap: wrap; }\n.manual .grow { flex-basis: 160px; }\n\n.picked { border-block: 1px solid var(--border); padding: 6px 0 8px; }\n#selected-count { margin-left: 4px; color: var(--focus); font: 600 12px/1.35 ui-monospace, monospace; }\n#clear { position: absolute; top: 6px; right: 0; min-height: 30px; padding: 4px 9px; }\n#selected { display: grid; gap: 6px; margin-top: 2px; }\n.selected-group { border-left: 3px solid var(--include-border); background: var(--include-bg); border-radius: 6px; padding: 5px 7px; }\n.selected-group > strong { color: var(--include); font-size: 12px; }\n.selected-group.exclude { border-color: var(--exclude-border); background: var(--exclude-bg); }\n.selected-group.exclude > strong { color: var(--exclude); }\n.selected-group.or { border-color: var(--or-border); background: var(--or-bg); }\n.selected-group.or > strong { color: var(--or); }\n.chip { display: flex; align-items: center; gap: 4px; margin-top: 4px; min-width: 0; background: var(--surface); border-radius: 5px; padding: 3px 5px; }\n.selected-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }\n.chip button { min-height: 26px; padding: 3px 5px; font-size: 11px; border-color: transparent; background: transparent; flex-shrink: 0; }\n.chip .to-include { color: var(--include); }\n.chip .to-exclude { color: var(--exclude); }\n.chip .to-or { color: var(--or); }\n.query-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 12px; margin: 6px 0 4px; }\n#query { font: 12px/1.55 ui-monospace, Consolas, monospace; background: var(--subtle); resize: vertical; min-height: 52px; }\n.small-actions, .preset-row { margin-top: 7px; }\n.small-actions button, .file-button, .preset-row button { font-size: 12px; }\n.preset { display: inline-flex; max-width: 100%; margin: 7px 5px 0 0; }\n.preset button { min-height: 29px; padding: 4px 7px; font-size: 12px; overflow-wrap: anywhere; }\n\n.settings-nav { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }\n.settings-nav button { min-height: 32px; padding: 5px 8px; }\n.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 45px; padding: 5px 0; }\n.setting-row label { display: block; }\n.setting-row .hint { margin-top: 0; }\n.switch { display: block; position: relative; width: 42px; height: 24px; flex: none; border-radius: 16px; }\n.switch input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }\n.switch > span { display: block; width: 100%; height: 100%; background: var(--border); border-radius: inherit; pointer-events: none; }\n.switch > span::before { content: \"\"; display: block; width: 18px; height: 18px; background: var(--surface); border-radius: 50%; transform: translate(3px, 3px); }\n.switch input:checked + span { background: var(--accent); }\n.switch input:checked + span::before { background: var(--on-accent); transform: translate(21px, 3px); }\n.switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }\n.with-unit { display: flex; align-items: center; gap: 5px; max-width: 110px; color: var(--muted); }\n.setting-group { border-top: 1px solid var(--border); padding: 7px 0 8px; margin-top: 8px; }\n.setting-group legend { padding-right: 7px; font-weight: 700; }\n.setting-group:disabled { opacity: .55; }\n.form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }\n.form-grid.two, .check-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.check-grid { display: grid; gap: 7px; }\n.check-grid label { display: flex; align-items: center; gap: 7px; min-height: 31px; padding: 5px 7px; color: var(--text); background: var(--subtle); border-radius: 6px; overflow-wrap: anywhere; }\n.file-button { position: relative; display: inline-grid; place-items: center; overflow: hidden; }\n.file-button input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }\n\nfooter { flex-shrink: 0; background: var(--subtle); }\n#status, #limits { overflow-wrap: anywhere; font-size: 12px; padding: 7px 15px; }\n#status { color: var(--focus); }\n#status:empty, #limits:empty { padding: 0; }\n.search-actions {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1.24fr);\n  gap: 8px;\n  padding: 11px 15px;\n  border-top: 1px solid var(--border);\n}\n.search-actions button { min-height: 39px; }\n@media (max-width: 600px) {\n  :host { top: 12px; }\n  #tool-panel { max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); }\n}\n@media (max-width: 420px) {\n  header, .tool-body, .search-actions { padding-inline: 10px; }\n  .tool-nav { padding-inline: 10px; }\n  .tag-inputs > label:not(.grow) { width: 100px; }\n  .brand-icon { width: 36px; height: 36px; }\n  .form-grid { gap: 6px; }\n}\n";
+const READER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --reader-gutter:12px;\n  --reader-side:296px;\n  position:fixed;\n  inset:0;\n  z-index:2147481000;\n  display:flex;\n  flex-direction:column;\n  background:var(--stage, var(--subtle));\n  color:var(--text);\n  font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif;\n  text-align:left;\n}\n:host(.inactive) { inset:auto auto var(--reader-gutter) var(--reader-gutter); background:transparent; }\n* { box-sizing:border-box; } [hidden] { display:none !important; }\n.reader-bar {\n  position:relative;\n  z-index:2;\n  flex:none;\n  display:flex;\n  flex-wrap:wrap;\n  justify-content:space-between;\n  align-items:center;\n  gap:8px 16px;\n  margin:var(--reader-gutter) var(--reader-gutter) 0;\n  padding:8px 10px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n}\n.reader-heading, .reader-actions, .reader-pagination { display:flex; align-items:center; gap:6px; }\n.reader-heading, .reader-actions { flex-wrap:wrap; min-width:0; }\n.reader-heading h1 { margin:0; font-size:16px; font-weight:650; }\n#reader-progress { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }\nbutton, summary, input, select { font:inherit; }\nbutton, summary, #reader-gallery {\n  border:1px solid var(--border);\n  border-radius:7px;\n  background:var(--subtle);\n  color:var(--text);\n  min-height:32px;\n  padding:5px 9px;\n  cursor:pointer;\n}\nbutton:hover:not(:disabled), summary:hover, #reader-gallery:hover { background:var(--hover); }\nbutton:disabled { opacity:.48; cursor:default; }\nbutton:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--focus, var(--accent)); outline-offset:2px; }\n#reader-auto-toggle[aria-pressed=\"true\"], details[open] > summary {\n  background:var(--selection, var(--hover));\n  border-color:var(--selection-border, var(--accent));\n}\n.reader-pagination button { min-width:32px; padding:0 7px; font-size:19px; line-height:1; }\n#reader-gallery { display:inline-flex; align-items:center; background:transparent; text-decoration:none; }\n#reader-start { background:var(--accent); border-color:var(--accent); color:var(--on-accent); box-shadow:0 4px 14px var(--shadow); }\n#reader-start:hover { background:var(--accent-hover); }\ndetails > summary { list-style:none; }\n.reader-settings {\n  position:absolute;\n  inset-block-start:calc(100% + var(--reader-gutter));\n  inset-inline-end:-1px;\n  width:var(--reader-side);\n  max-width:100%;\n  max-height:var(--reader-panel-height, 65dvh);\n  overflow-y:auto;\n  overscroll-behavior:contain;\n  scrollbar-width:thin;\n  padding:12px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n  box-shadow:0 6px 18px var(--shadow);\n}\n.reader-settings h2 { margin:0; font-size:15px; }\n.reader-settings section { border-top:1px solid var(--border); margin-top:10px; padding-top:9px; }\n.reader-settings h3 { margin:0 0 6px; font-size:13px; }\n.reader-settings label { display:flex; justify-content:space-between; align-items:center; min-height:32px; margin:3px 0; gap:8px; }\n.reader-settings input, .reader-settings select { width:108px; min-width:0; background:var(--subtle); color:var(--text); border:1px solid var(--border); padding:5px 6px; border-radius:6px; }\n.reader-settings input[type=\"checkbox\"], .reader-settings input[type=\"range\"] { accent-color:var(--accent); }\n.reader-settings input[type=\"checkbox\"] { width:16px; height:16px; }\n.reader-settings input[type=\"range\"] { width:100%; padding:0; margin:4px 0 8px; }\n.reader-hint, #reader-status { color:var(--muted); margin:6px 0 0; font-size:12px; }\n#reader-status:not(:empty) { color:var(--text); padding:7px 8px; border-radius:6px; background:var(--subtle); }\n#reader-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; overflow-anchor:none; }\n#reader-pages { display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; padding:8px 0; min-height:100%; overflow-anchor:none; }\nfigure { position:relative; flex-shrink:0; max-width:100%; margin:0; background:var(--surface); border-radius:3px; box-shadow:0 0 0 1px var(--border); overflow:hidden; overflow-anchor:none; }\nfigure > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }\nfigcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; color:var(--muted); background:var(--surface); font-size:11px; opacity:.8; z-index:1; pointer-events:none; }\n.placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:20px; color:var(--muted); text-align:center; }\n@media(min-width:960px) {\n  .reader-bar:has(details[open]) + #reader-scroll { margin-inline-end:calc(var(--reader-side) + 2 * var(--reader-gutter)); }\n}\n@media(max-width:520px) {\n  :host { --reader-gutter:8px; }\n  .reader-bar { gap:6px; padding:7px; }\n  .reader-heading { width:100%; }\n  .reader-heading h1 { font-size:14px; }\n  button, summary, #reader-gallery { min-height:32px; padding:4px 7px; font-size:12px; }\n  .reader-actions, .reader-pagination { gap:4px; }\n  .reader-settings { inset-inline:-1px; width:auto; max-width:none; }\n}\n";
+const COMMENTS_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host { display:block; margin:12px auto; max-width:100%; font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; }\n.comments-bar { box-sizing:border-box; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:11px 13px; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; }\nh2 { margin:0; font-size:14px; }\nbutton { min-height:34px; padding:6px 11px; font:inherit; line-height:1.35; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:8px; cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--focus); }\nbutton:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }\n";
+const HOVER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --hover-top:min(72px, 12vh);\n  position:fixed; right:12px; top:var(--hover-top); width:320px; max-width:calc(100vw - 24px); z-index:2147482001;\n  color:var(--text); font:13px/1.55 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left;\n}\n:host([data-placement=\"bottom\"]) { top:auto; bottom:12px; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection {\n  display:flex; flex-direction:column; overflow:hidden; background:var(--surface);\n  border:1px solid var(--border); border-radius:12px; box-shadow:0 6px 16px var(--shadow);\n  max-height:calc(100vh - var(--hover-top) - 12px); max-height:calc(100dvh - var(--hover-top) - 12px);\n}\n:host([data-placement=\"bottom\"]) section { max-height:min(420px, 45vh); max-height:min(420px, 45dvh); }\nheader { display:flex; flex:none; align-items:start; gap:8px; padding:10px 12px; background:var(--subtle); border-bottom:1px solid var(--border); }\n.gallery-heading { flex:1; min-width:0; }\n.eyebrow { color:var(--muted); font-size:11px; font-weight:590; }\nh2 { margin:0; font-size:16px; line-height:1.35; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }\nbutton { flex:none; width:29px; min-height:29px; padding:0; font:18px/1 system-ui,sans-serif; color:var(--text); border:1px solid var(--border); border-radius:8px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--focus); }\nbutton:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }\n#hover-content { min-height:0; padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }\n#hover-tags { color:var(--muted); }\n.gallery-tags { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:5px 9px; align-items:baseline; margin:0; }\n.gallery-tags dt { font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:4px; min-width:0; margin:0; }\n.tag { max-width:100%; padding:1px 6px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); color:var(--text); font-size:12px; overflow-wrap:anywhere; }\n#hover-thumbnails { margin-top:10px; padding-top:8px; border-top:1px solid var(--border); }\n.thumbnail-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }\nh3 { margin:0; font-size:14px; }\n#hover-thumbnail-count { color:var(--muted); white-space:nowrap; }\n.thumbnails { display:grid; grid-template-columns:repeat(var(--thumbnail-columns), minmax(0, 1fr)); gap:5px; margin-top:7px; max-width:calc(var(--thumbnail-columns) * (var(--thumbnail-width) + 5px) - 5px); }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n";
+const BRAND_ICON = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" rx=\"16\" fill=\"#EEE5F6\"/>\n  <path d=\"M11 19c8-3 15-2 21 3 6-5 13-6 21-3v28c-8-3-15-2-21 3-6-5-13-6-21-3Z\" fill=\"#FFFCFF\" stroke=\"#65477E\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n  <path d=\"M32 23v26\" fill=\"none\" stroke=\"#65477E\" stroke-width=\"3\"/>\n  <rect x=\"16\" y=\"25\" width=\"11\" height=\"13\" rx=\"3\" fill=\"#C9B2DD\"/>\n  <path d=\"M17 43h9\" fill=\"none\" stroke=\"#AD91C5\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n  <path d=\"M39 18h10v20l-5-4-5 4Z\" fill=\"#D66998\"/>\n  <path d=\"M39 43h8\" fill=\"none\" stroke=\"#AD91C5\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n</svg>";
 const DICTIONARY = 'eh-search-tool:dictionary:v1';
 const DICTIONARY_URL = 'https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json';
 const galleryLinks = setupGalleryLinks();
 const MODE_LABELS = { include: '必须包含', exclude: '排除此标签', or: '任一包含（OR）' };
-const MODE_HINTS = { include: '绿色标签必须全部满足。', exclude: '含有任一红色标签的结果都会排除。', or: '蓝色标签至少满足一个，同时满足必须包含和排除条件。' };
+const MODE_HINTS = { include: '结果必须包含所有此类标签。', exclude: '含有任一此类标签的结果会被排除。', or: '结果至少满足一个 OR 标签，同时满足其他条件。' };
 const MODE_SWITCHES = { include: '改为包含', exclude: '改为排除', or: '改为 OR' };
 
 function mount(input) {
@@ -1198,61 +1293,129 @@ function mount(input) {
   style.textContent = STYLE;
   root.append(style);
   const panel = document.createElement('section');
+  panel.id = 'tool-panel';
   panel.setAttribute('aria-label', 'eh工具');
   const launcher = document.createElement('button');
   launcher.type = 'button'; launcher.id = 'launcher'; launcher.textContent = 'eh工具';
   launcher.setAttribute('aria-label', '展开eh工具'); launcher.setAttribute('aria-expanded', 'false');
+  launcher.setAttribute('aria-controls', panel.id);
   root.append(launcher);
   panel.innerHTML = `
-    <header><div><h2>eh工具</h2><p class="hint">组合条件，可填入或直接搜索</p></div>
-      <div class="header-actions"><button id="theme" type="button">深色</button><button id="toggle" aria-expanded="true" aria-controls="body">收起</button></div></header>
+    <header><div class="brand"><span class="brand-icon" aria-hidden="true">${BRAND_ICON}</span><h2>eh工具</h2></div>
+      <div class="header-actions"><button class="quiet" id="theme" type="button">浅色</button><button class="quiet" id="toggle" type="button" aria-expanded="true" aria-controls="tool-panel">收起</button></div></header>
+    <div class="tool-nav" role="group" aria-label="工具面板">
+      <button id="show-builder" type="button" aria-pressed="true" aria-controls="builder-pane">搜索组合</button>
+      <button id="show-settings" type="button" aria-pressed="false" aria-controls="settings-pane">设置</button>
+    </div>
     <div id="body">
-      <details class="block" data-section="filters" open><summary>页数与评分筛选</summary><div class="block-content"><div class="native-filters">
-        <fieldset><legend>页数范围</legend><div class="range"><label>最少页数<input id="page-min" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label><span>—</span><label>最多页数<input id="page-max" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label></div></fieldset>
-        <label>最低评分<select id="rating"><option value="0">不限</option><option value="2">2 星</option><option value="3">3 星</option><option value="4">4 星</option><option value="5">5 星</option></select></label>
+      <div class="tool-body" id="builder-pane" data-pane-view="builder">
+        <details class="tag-choice" data-section="tags" open>
+          <summary>标签</summary>
+          <div class="tabs" role="group" aria-label="标签来源"><button type="button" data-view="all" aria-pressed="true">查找</button><button type="button" data-view="recent" aria-pressed="false">历史</button></div>
+          <div class="tag-inputs">
+            <label class="grow">查找标签<input id="lookup" type="search" placeholder="中文、英文或 namespace:tag" autocomplete="off"></label>
+            <label>分类<select id="namespace"><option value="">全部分类</option></select></label>
+          </div>
+          <div class="tag-purpose" role="group" aria-label="添加标签的用途" aria-describedby="mode-hint">
+            <span>添加为</span><button type="button" data-add-mode="include" aria-pressed="true">包含</button><button type="button" data-add-mode="exclude" aria-pressed="false">排除</button><button type="button" data-add-mode="or" aria-pressed="false">任一（OR）</button>
+          </div>
+          <p id="mode-hint" class="sr-only">${MODE_HINTS.include}</p>
+          <p id="count" class="sr-only"></p>
+          <div id="results" aria-label="可选标签"></div>
+          <button id="more" type="button" hidden>显示更多</button>
+          <details class="disclosure" data-section="manual"><summary>手动添加标签</summary>
+            <div class="manual">
+              <label class="grow">命名空间和标签<input id="manual" placeholder="artist:example artist"></label>
+              <label>用途<select id="manual-mode"><option value="include">必须包含</option><option value="exclude">排除此标签</option><option value="or">任一包含（OR）</option></select></label>
+              <button type="button" id="add-manual">添加</button>
+            </div><p class="hint">只填写标签名称时，先选择分类。</p>
+          </details>
+        </details>
+        <details class="picked" data-section="selected" open>
+          <summary>已选条件 <span id="selected-count" aria-hidden="true">0</span><span id="selection-summary" class="sr-only">0 个标签</span></summary>
+          <button class="quiet" id="clear" type="button" aria-label="清空已选条件">清空</button><div id="selected"></div>
+        </details>
+        <label>关键词<input id="keywords" placeholder="添加关键词或其他搜索语法"></label>
+        <details class="disclosure" data-section="filters"><summary>页数与评分</summary>
+          <div class="form-grid">
+            <label>最少页数<input id="page-min" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label>
+            <label>最多页数<input id="page-max" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label>
+            <label>最低评分<select id="rating"><option value="0">不限</option><option value="2">2 星</option><option value="3">3 星</option><option value="4">4 星</option><option value="5">5 星</option></select></label>
+          </div>
+        </details>
+        <details class="disclosure" data-section="presets"><summary>搜索语句与常用组合</summary>
+          <div class="query-head"><label for="query">待填入的搜索语句</label><span id="length"></span></div>
+          <textarea id="query" readonly rows="2" spellcheck="false"></textarea>
+          <div class="small-actions"><button type="button" id="read-native">读取原搜索栏</button><button type="button" id="restore-last" hidden>恢复上次组合</button></div>
+          <div class="preset-row"><label class="grow">组合名称<input id="preset-name" maxlength="40"></label><button type="button" id="save-preset">保存组合</button></div>
+          <div id="presets"></div>
+        </details>
       </div>
-      </div></details><details class="block" data-section="tags" open><summary>标签选择</summary><div class="block-content">
-      <div class="tabs" role="group" aria-label="标签列表"><button data-view="recent" aria-pressed="false">历史标签</button><button data-view="all" aria-pressed="true">查找新标签</button></div>
-      <div class="toolbar">
-        <label class="grow">查找标签<input id="lookup" type="search" placeholder="中文、英文或 namespace:tag" autocomplete="off"></label>
-        <label>分类<select id="namespace"><option value="">全部分类</option></select></label>
+      <div class="tool-body" id="settings-pane" data-pane-view="settings" hidden>
+        <div class="settings-nav" role="group" aria-label="设置分类">
+          <button type="button" data-preference="hover" aria-pressed="true" aria-controls="preferences-hover">悬停预览</button>
+          <button type="button" data-preference="site" aria-pressed="false" aria-controls="preferences-site">站点</button>
+          <button type="button" data-preference="dictionary" aria-pressed="false" aria-controls="preferences-dictionary">词库</button>
+          <button type="button" data-preference="reading" aria-pressed="false" aria-controls="preferences-reading">阅读</button>
+          <button type="button" data-preference="comments" aria-pressed="false" aria-controls="preferences-comments">评论</button>
+        </div>
+        <div id="preferences-hover" data-preference-view="hover">
+          <div class="setting-row">
+            <div><h3>画廊悬停预览</h3><p class="hint">在搜索页显示标签和缩略图</p></div>
+            <label class="switch"><input id="hover-enabled" type="checkbox" role="switch" aria-label="画廊悬停预览"><span aria-hidden="true"></span></label>
+          </div>
+          <div class="setting-row">
+            <label for="hover-delay">悬停等待<span class="sr-only">（秒）</span></label>
+            <div class="with-unit"><input id="hover-delay" type="number" min="0" max="10" step="0.1"><span aria-hidden="true">秒</span></div>
+          </div>
+          <fieldset class="setting-group" id="hover-thumbnail-settings"><legend>缩略图布局</legend>
+            <div class="form-grid">${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => {
+              const input = `<input id="${id}" type="number" min="${min}" max="${max}" step="1">`;
+              return id === 'hover-thumbnail-width'
+                ? `<label>单张最大宽度<span class="sr-only">（px）</span><span class="with-unit">${input}<span aria-hidden="true">px</span></span></label>`
+                : `<label>${label}${input}</label>`;
+            }).join('')}</div>
+          </fieldset>
+          <fieldset class="setting-group" id="hover-groups"><legend>显示的标签组</legend><div class="check-grid" id="hover-group-checks"></div></fieldset>
+          <p class="hint">布局修改后即时生效。移开后保留预览，可点击 × 关闭。</p>
+        </div>
+        <div id="preferences-site" data-preference-view="site" hidden>
+          <h3>画廊打开方式</h3>
+          <label class="setting-row">在新标签页打开画廊<input id="gallery-new-tab" type="checkbox" checked></label>
+          <label class="setting-row">打开后切换到新标签页<input id="gallery-focus" type="checkbox" checked></label>
+          <p id="gallery-focus-hint" class="hint"></p>
+        </div>
+        <div id="preferences-dictionary" data-preference-view="dictionary" hidden>
+          <h3>中英文标签词库</h3>
+          <label class="setting-row">新标签使用完整名称匹配<input id="exact" type="checkbox" checked></label>
+          <p id="dictionary-info" class="hint"></p>
+          <div class="small-actions"><button type="button" id="update">加载 / 更新完整词库</button><label class="file-button">导入 JSON<input id="import" type="file" accept=".json,application/json"></label></div>
+          <p class="hint">完整词库来自 EhTagTranslation，按需下载，仅保存标签名称。可与 EhSyringe 一起使用。</p>
+          <a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">词库来源及许可：EhTagTranslation · CC BY-NC-SA 3.0</a>
+        </div>
+        <div id="preferences-reading" data-preference-view="reading" hidden>
+          <h3>连续阅读</h3>
+          <label class="setting-row">在图片页启用<input id="reader-enabled" type="checkbox"></label>
+          <div class="form-grid two">
+            <label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label>
+            <label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label>
+            <label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label>
+            <label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label>
+          </div>
+          <p class="hint">0 次关闭自动重试。修改后在下次打开图片页时生效。</p>
+        </div>
+        <div id="preferences-comments" data-preference-view="comments" hidden>
+          <h3>评论区</h3>
+          <label class="setting-row">显示评论区收起按钮<input id="comments-enabled" type="checkbox"></label>
+          <label class="setting-row">打开画廊时默认收起<input id="comments-collapsed" type="checkbox"></label>
+          <p class="hint">修改后在下次打开画廊时生效。</p>
+        </div>
       </div>
-      <div class="tag-purpose" role="group" aria-label="标签用途"><span>点击标签时：</span><button data-add-mode="include" aria-pressed="true">必须包含</button><button data-add-mode="exclude" aria-pressed="false">排除此标签</button><button data-add-mode="or" aria-pressed="false">任一包含（OR）</button></div>
-      <p id="mode-hint" class="hint">${MODE_HINTS.include}</p>
-      <div class="list-meta"><span id="count"></span><span>点击名称添加 · 再点取消</span></div>
-      <div id="results" aria-label="可选标签"></div>
-      <div class="more"><button id="more" hidden>显示更多</button></div>
-      <details data-section="manual"><summary>手动添加标签</summary><div class="manual"><label class="grow">英文标签<input id="manual" placeholder="例如 artist:example artist"></label><label>用途<select id="manual-mode"><option value="include">必须包含</option><option value="exclude">排除此标签</option><option value="or">任一包含（OR）</option></select></label><button id="add-manual">添加</button></div><p class="hint">填写 namespace:tag；只写标签时，需要先选择分类。</p></details>
-      </div></details><details class="block" data-section="selected" open><summary>已选条件 <span id="selection-summary">0 个标签</span></summary><div class="block-content"><div class="selection-title"><h3>已选标签 <span id="selected-count">0</span></h3><button id="clear">清空已选</button></div>
-      <div id="selected"></div></div></details>
-      <label class="keywords">关键词 / 其他搜索语法<input id="keywords" placeholder="可输入多个词，用空格分隔"></label>
-      <div class="query-head"><label for="query">待填入的搜索语句</label><span id="length"></span></div>
-      <textarea id="query" readonly rows="2" spellcheck="false"></textarea><p id="limits" class="hint error"></p>
-      <div class="small-actions"><button id="read-native">读取原搜索栏</button><button id="restore-last" hidden>恢复上次组合</button></div>
-      <details class="block" data-section="presets"><summary>保存常用组合</summary><div class="block-content">
-        <div class="preset-row"><label class="grow">组合名称<input id="preset-name" maxlength="40" placeholder="给当前搜索起个名字"></label><button id="save-preset">保存组合</button></div>
-        <div id="presets"></div>
-      </div></details>
-      <details class="block" data-section="settings"><summary>设置</summary><div class="block-content"><details data-section="site"><summary>站点行为</summary><label class="exact"><input id="gallery-new-tab" type="checkbox" checked> 点击画廊时在新标签页打开</label><label class="exact"><input id="gallery-focus" type="checkbox" checked> 打开画廊后切换到新标签页</label><p id="gallery-focus-hint" class="hint"></p></details>
-      <details data-section="hover"><summary>悬停标签</summary>
-        <label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label>
-        <label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label>
-        <fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset>
-        <fieldset id="hover-thumbnail-settings"><legend>缩略图布局</legend><div class="toolbar">
-          ${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => `
-            <label class="grow">${label}<input id="${id}" type="number" min="${min}" max="${max}" step="1"></label>`).join('')}
-        </div></fieldset>
-        <p class="hint">默认等待 1 秒，支持 0–10 秒。移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p>
-      </details>
-      <details data-section="comments"><summary>评论区设置</summary><label class="exact"><input id="comments-enabled" type="checkbox"> 画廊详情页显示评论区收起按钮</label><label class="exact"><input id="comments-collapsed" type="checkbox"> 打开画廊时默认收起评论区</label><p class="hint">详情页可随时展开或收起；设置在下次打开画廊时生效。</p></details>
-      <details data-section="dictionary"><summary>词库与高级设置</summary>
-        <label class="exact"><input id="exact" type="checkbox" checked> 新添加的标签使用完整名称匹配</label>
-        <div class="dictionary"><div><strong>中英文标签词库</strong><p id="dictionary-info" class="hint"></p></div><button id="update">加载 / 更新完整词库</button><label class="file-button">导入 JSON<input id="import" type="file" accept=".json,application/json"></label></div>
-        <p class="hint">完整词库来自 EhTagTranslation，按需下载，仅保存标签名称。不显示描述或图片，可与 EhSyringe 一起使用。</p>
-        <a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">词库来源及许可：EhTagTranslation · CC BY-NC-SA 3.0</a>
-      </details>
-      <details data-section="reading"><summary>连续阅读设置</summary><label class="exact"><input id="reader-enabled" type="checkbox"> 图片页启用连续阅读</label><div class="reading-options"><label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label><label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label></div><div class="reading-options"><label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label><label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label></div><p class="hint">0 次关闭自动重试；修改后在下次打开图片页时生效。</p></details></div></details>
-    </div><footer><div class="search-actions"><button id="fill" type="button">填入搜索栏</button><button class="primary" id="fill-search" type="button">填入并搜索</button></div><p class="hint">填入仅替换条件；填入并搜索立即执行。</p><p id="status" role="status" aria-live="polite"></p></footer>`;
+    </div>
+    <footer>
+      <p id="limits" class="error"></p><p id="status" role="status" aria-live="polite"></p>
+      <div class="search-actions" id="search-actions"><button id="fill" type="button">填入搜索栏</button><button class="primary" id="fill-search" type="button">填入并搜索</button></div>
+    </footer>`;
   root.append(panel);
   setupSections(root, message => status(message, true));
   setupTheme(root, root.getElementById('theme'), message => status(message, true));
@@ -1316,6 +1479,33 @@ function mount(input) {
     $('status').textContent = message;
     $('status').classList.toggle('error', error);
   }
+  function showPane(pane) {
+    const editingSearch = pane === 'builder';
+    if ($('builder-pane').hidden === !editingSearch) return;
+    $('builder-pane').hidden = !editingSearch;
+    $('settings-pane').hidden = editingSearch;
+    $('search-actions').hidden = !editingSearch;
+    $('limits').hidden = !editingSearch;
+    $('show-builder').setAttribute('aria-pressed', String(editingSearch));
+    $('show-settings').setAttribute('aria-pressed', String(!editingSearch));
+    $('body').scrollTop = 0;
+    status('');
+  }
+  $('show-builder').addEventListener('click', () => showPane('builder'));
+  $('show-settings').addEventListener('click', () => showPane('settings'));
+  const preferenceButtons = root.querySelectorAll('[data-preference]');
+  for (const button of preferenceButtons) {
+    button.addEventListener('click', () => {
+      if (button.getAttribute('aria-pressed') === 'true') return;
+      for (const option of preferenceButtons) {
+        const selected = option === button;
+        option.setAttribute('aria-pressed', String(selected));
+        $(option.getAttribute('aria-controls')).hidden = !selected;
+      }
+      status('');
+      $('body').scrollTop = 0;
+    });
+  }
   function persist() {
     try { writeStore(STORE, prefs); return true; }
     catch { status('无法保存设置，请检查脚本管理器的存储权限。', true); return false; }
@@ -1358,12 +1548,11 @@ function mount(input) {
       $('selected').append(empty);
     }
     const groups = new Map();
-    for (const [mode, title, hint] of [['include', '必须包含', MODE_HINTS.include], ['exclude', '排除标签', MODE_HINTS.exclude], ['or', MODE_LABELS.or, MODE_HINTS.or]]) {
-      if (mode === 'or' && !state.selected.some(item => item.mode === mode)) continue;
+    for (const [mode, title] of [['include', '必须包含'], ['exclude', '排除标签'], ['or', MODE_LABELS.or]]) {
+      if (!state.selected.some(item => item.mode === mode)) continue;
       const group = document.createElement('div'); group.className = `selected-group ${mode}`; group.dataset.mode = mode;
       const heading = document.createElement('strong'); heading.textContent = title;
-      const help = document.createElement('p'); help.className = 'hint'; help.textContent = hint;
-      group.append(heading, help); $('selected').append(group); groups.set(mode, group);
+      group.append(heading); $('selected').append(group); groups.set(mode, group);
     }
     for (const item of state.selected) {
       const key = tagKey(item);
@@ -1405,7 +1594,7 @@ function mount(input) {
     $('more').hidden = results.length <= pageSize;
     if (!results.length) {
       const empty = document.createElement('p'); empty.className = 'empty';
-      empty.textContent = view === 'recent' ? '还没有历史。到“查找新标签”选择，用过的标签会保存在这里。' : '没有匹配项。可加载完整词库，或手动添加英文标签。';
+      empty.textContent = view === 'recent' ? '暂无历史标签。通过“查找”添加的标签会保存在这里。' : '没有匹配项。可在设置中加载完整词库，或手动添加标签。';
       $('results').append(empty);
     }
     const selected = new Map(state.selected.map(item => [tagKey(item), item.mode]));
@@ -1510,10 +1699,10 @@ function mount(input) {
   renderGalleryFocus();
   const galleryHover = setupGalleryHover(root, displayName);
   for (const [key, name] of Object.entries(NAMESPACES)) {
-    const label = document.createElement('label'); label.className = 'exact';
+    const label = document.createElement('label');
     const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = key;
     checkbox.dataset.hoverGroup = key;
-    label.append(checkbox, document.createTextNode(`${name} · ${key}`)); $('hover-groups').append(label);
+    label.append(checkbox, document.createTextNode(name)); $('hover-group-checks').append(label);
   }
   function renderHoverSettings() {
     const settings = readUI().hover;
@@ -1525,8 +1714,8 @@ function mount(input) {
     root.querySelectorAll('[data-hover-group]').forEach(control => { control.checked = settings.groups.includes(control.value); });
   }
   function saveHover(patch) {
-    try { updateUI({ hover: patch }); galleryHover?.refresh(); status('悬停标签设置已保存。'); }
-    catch { status('无法保存悬停标签设置。', true); }
+    try { updateUI({ hover: patch }); galleryHover?.refresh(); status('悬停预览设置已保存。'); }
+    catch { status('无法保存悬停预览设置。', true); }
     renderHoverSettings();
   }
   renderHoverSettings();
@@ -1678,8 +1867,18 @@ function mount(input) {
     launcher.setAttribute('aria-expanded', String(!prefs.collapsed));
     $('toggle').setAttribute('aria-expanded', String(!prefs.collapsed));
   }
-  $('toggle').addEventListener('click', () => { prefs.collapsed = !prefs.collapsed; collapse(); persist(); });
-  launcher.addEventListener('click', () => { prefs.collapsed = false; collapse(); persist(); });
+  $('toggle').addEventListener('click', () => {
+    prefs.collapsed = true;
+    collapse();
+    launcher.focus({ preventScroll: true });
+    persist();
+  });
+  launcher.addEventListener('click', () => {
+    prefs.collapsed = false;
+    collapse();
+    $('toggle').focus({ preventScroll: true });
+    persist();
+  });
   for (const [key, name] of Object.entries(NAMESPACES)) {
     const option = document.createElement('option'); option.value = key; option.textContent = `${name} · ${key}`; $('namespace').append(option);
   }

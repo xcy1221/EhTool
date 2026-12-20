@@ -2,7 +2,7 @@ const DICTIONARY = 'eh-search-tool:dictionary:v1';
 const DICTIONARY_URL = 'https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json';
 const galleryLinks = setupGalleryLinks();
 const MODE_LABELS = { include: '必须包含', exclude: '排除此标签', or: '任一包含（OR）' };
-const MODE_HINTS = { include: '绿色标签必须全部满足。', exclude: '含有任一红色标签的结果都会排除。', or: '蓝色标签至少满足一个，同时满足必须包含和排除条件。' };
+const MODE_HINTS = { include: '结果必须包含所有此类标签。', exclude: '含有任一此类标签的结果会被排除。', or: '结果至少满足一个 OR 标签，同时满足其他条件。' };
 const MODE_SWITCHES = { include: '改为包含', exclude: '改为排除', or: '改为 OR' };
 
 function mount(input) {
@@ -16,61 +16,129 @@ function mount(input) {
   style.textContent = STYLE;
   root.append(style);
   const panel = document.createElement('section');
+  panel.id = 'tool-panel';
   panel.setAttribute('aria-label', 'eh工具');
   const launcher = document.createElement('button');
   launcher.type = 'button'; launcher.id = 'launcher'; launcher.textContent = 'eh工具';
   launcher.setAttribute('aria-label', '展开eh工具'); launcher.setAttribute('aria-expanded', 'false');
+  launcher.setAttribute('aria-controls', panel.id);
   root.append(launcher);
   panel.innerHTML = `
-    <header><div><h2>eh工具</h2><p class="hint">组合条件，可填入或直接搜索</p></div>
-      <div class="header-actions"><button id="theme" type="button">深色</button><button id="toggle" aria-expanded="true" aria-controls="body">收起</button></div></header>
+    <header><div class="brand"><span class="brand-icon" aria-hidden="true">${BRAND_ICON}</span><h2>eh工具</h2></div>
+      <div class="header-actions"><button class="quiet" id="theme" type="button">浅色</button><button class="quiet" id="toggle" type="button" aria-expanded="true" aria-controls="tool-panel">收起</button></div></header>
+    <div class="tool-nav" role="group" aria-label="工具面板">
+      <button id="show-builder" type="button" aria-pressed="true" aria-controls="builder-pane">搜索组合</button>
+      <button id="show-settings" type="button" aria-pressed="false" aria-controls="settings-pane">设置</button>
+    </div>
     <div id="body">
-      <details class="block" data-section="filters" open><summary>页数与评分筛选</summary><div class="block-content"><div class="native-filters">
-        <fieldset><legend>页数范围</legend><div class="range"><label>最少页数<input id="page-min" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label><span>—</span><label>最多页数<input id="page-max" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label></div></fieldset>
-        <label>最低评分<select id="rating"><option value="0">不限</option><option value="2">2 星</option><option value="3">3 星</option><option value="4">4 星</option><option value="5">5 星</option></select></label>
+      <div class="tool-body" id="builder-pane" data-pane-view="builder">
+        <details class="tag-choice" data-section="tags" open>
+          <summary>标签</summary>
+          <div class="tabs" role="group" aria-label="标签来源"><button type="button" data-view="all" aria-pressed="true">查找</button><button type="button" data-view="recent" aria-pressed="false">历史</button></div>
+          <div class="tag-inputs">
+            <label class="grow">查找标签<input id="lookup" type="search" placeholder="中文、英文或 namespace:tag" autocomplete="off"></label>
+            <label>分类<select id="namespace"><option value="">全部分类</option></select></label>
+          </div>
+          <div class="tag-purpose" role="group" aria-label="添加标签的用途" aria-describedby="mode-hint">
+            <span>添加为</span><button type="button" data-add-mode="include" aria-pressed="true">包含</button><button type="button" data-add-mode="exclude" aria-pressed="false">排除</button><button type="button" data-add-mode="or" aria-pressed="false">任一（OR）</button>
+          </div>
+          <p id="mode-hint" class="sr-only">${MODE_HINTS.include}</p>
+          <p id="count" class="sr-only"></p>
+          <div id="results" aria-label="可选标签"></div>
+          <button id="more" type="button" hidden>显示更多</button>
+          <details class="disclosure" data-section="manual"><summary>手动添加标签</summary>
+            <div class="manual">
+              <label class="grow">命名空间和标签<input id="manual" placeholder="artist:example artist"></label>
+              <label>用途<select id="manual-mode"><option value="include">必须包含</option><option value="exclude">排除此标签</option><option value="or">任一包含（OR）</option></select></label>
+              <button type="button" id="add-manual">添加</button>
+            </div><p class="hint">只填写标签名称时，先选择分类。</p>
+          </details>
+        </details>
+        <details class="picked" data-section="selected" open>
+          <summary>已选条件 <span id="selected-count" aria-hidden="true">0</span><span id="selection-summary" class="sr-only">0 个标签</span></summary>
+          <button class="quiet" id="clear" type="button" aria-label="清空已选条件">清空</button><div id="selected"></div>
+        </details>
+        <label>关键词<input id="keywords" placeholder="添加关键词或其他搜索语法"></label>
+        <details class="disclosure" data-section="filters"><summary>页数与评分</summary>
+          <div class="form-grid">
+            <label>最少页数<input id="page-min" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label>
+            <label>最多页数<input id="page-max" type="text" inputmode="numeric" placeholder="不限" autocomplete="off"></label>
+            <label>最低评分<select id="rating"><option value="0">不限</option><option value="2">2 星</option><option value="3">3 星</option><option value="4">4 星</option><option value="5">5 星</option></select></label>
+          </div>
+        </details>
+        <details class="disclosure" data-section="presets"><summary>搜索语句与常用组合</summary>
+          <div class="query-head"><label for="query">待填入的搜索语句</label><span id="length"></span></div>
+          <textarea id="query" readonly rows="2" spellcheck="false"></textarea>
+          <div class="small-actions"><button type="button" id="read-native">读取原搜索栏</button><button type="button" id="restore-last" hidden>恢复上次组合</button></div>
+          <div class="preset-row"><label class="grow">组合名称<input id="preset-name" maxlength="40"></label><button type="button" id="save-preset">保存组合</button></div>
+          <div id="presets"></div>
+        </details>
       </div>
-      </div></details><details class="block" data-section="tags" open><summary>标签选择</summary><div class="block-content">
-      <div class="tabs" role="group" aria-label="标签列表"><button data-view="recent" aria-pressed="false">历史标签</button><button data-view="all" aria-pressed="true">查找新标签</button></div>
-      <div class="toolbar">
-        <label class="grow">查找标签<input id="lookup" type="search" placeholder="中文、英文或 namespace:tag" autocomplete="off"></label>
-        <label>分类<select id="namespace"><option value="">全部分类</option></select></label>
+      <div class="tool-body" id="settings-pane" data-pane-view="settings" hidden>
+        <div class="settings-nav" role="group" aria-label="设置分类">
+          <button type="button" data-preference="hover" aria-pressed="true" aria-controls="preferences-hover">悬停预览</button>
+          <button type="button" data-preference="site" aria-pressed="false" aria-controls="preferences-site">站点</button>
+          <button type="button" data-preference="dictionary" aria-pressed="false" aria-controls="preferences-dictionary">词库</button>
+          <button type="button" data-preference="reading" aria-pressed="false" aria-controls="preferences-reading">阅读</button>
+          <button type="button" data-preference="comments" aria-pressed="false" aria-controls="preferences-comments">评论</button>
+        </div>
+        <div id="preferences-hover" data-preference-view="hover">
+          <div class="setting-row">
+            <div><h3>画廊悬停预览</h3><p class="hint">在搜索页显示标签和缩略图</p></div>
+            <label class="switch"><input id="hover-enabled" type="checkbox" role="switch" aria-label="画廊悬停预览"><span aria-hidden="true"></span></label>
+          </div>
+          <div class="setting-row">
+            <label for="hover-delay">悬停等待<span class="sr-only">（秒）</span></label>
+            <div class="with-unit"><input id="hover-delay" type="number" min="0" max="10" step="0.1"><span aria-hidden="true">秒</span></div>
+          </div>
+          <fieldset class="setting-group" id="hover-thumbnail-settings"><legend>缩略图布局</legend>
+            <div class="form-grid">${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => {
+              const input = `<input id="${id}" type="number" min="${min}" max="${max}" step="1">`;
+              return id === 'hover-thumbnail-width'
+                ? `<label>单张最大宽度<span class="sr-only">（px）</span><span class="with-unit">${input}<span aria-hidden="true">px</span></span></label>`
+                : `<label>${label}${input}</label>`;
+            }).join('')}</div>
+          </fieldset>
+          <fieldset class="setting-group" id="hover-groups"><legend>显示的标签组</legend><div class="check-grid" id="hover-group-checks"></div></fieldset>
+          <p class="hint">布局修改后即时生效。移开后保留预览，可点击 × 关闭。</p>
+        </div>
+        <div id="preferences-site" data-preference-view="site" hidden>
+          <h3>画廊打开方式</h3>
+          <label class="setting-row">在新标签页打开画廊<input id="gallery-new-tab" type="checkbox" checked></label>
+          <label class="setting-row">打开后切换到新标签页<input id="gallery-focus" type="checkbox" checked></label>
+          <p id="gallery-focus-hint" class="hint"></p>
+        </div>
+        <div id="preferences-dictionary" data-preference-view="dictionary" hidden>
+          <h3>中英文标签词库</h3>
+          <label class="setting-row">新标签使用完整名称匹配<input id="exact" type="checkbox" checked></label>
+          <p id="dictionary-info" class="hint"></p>
+          <div class="small-actions"><button type="button" id="update">加载 / 更新完整词库</button><label class="file-button">导入 JSON<input id="import" type="file" accept=".json,application/json"></label></div>
+          <p class="hint">完整词库来自 EhTagTranslation，按需下载，仅保存标签名称。可与 EhSyringe 一起使用。</p>
+          <a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">词库来源及许可：EhTagTranslation · CC BY-NC-SA 3.0</a>
+        </div>
+        <div id="preferences-reading" data-preference-view="reading" hidden>
+          <h3>连续阅读</h3>
+          <label class="setting-row">在图片页启用<input id="reader-enabled" type="checkbox"></label>
+          <div class="form-grid two">
+            <label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label>
+            <label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label>
+            <label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label>
+            <label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label>
+          </div>
+          <p class="hint">0 次关闭自动重试。修改后在下次打开图片页时生效。</p>
+        </div>
+        <div id="preferences-comments" data-preference-view="comments" hidden>
+          <h3>评论区</h3>
+          <label class="setting-row">显示评论区收起按钮<input id="comments-enabled" type="checkbox"></label>
+          <label class="setting-row">打开画廊时默认收起<input id="comments-collapsed" type="checkbox"></label>
+          <p class="hint">修改后在下次打开画廊时生效。</p>
+        </div>
       </div>
-      <div class="tag-purpose" role="group" aria-label="标签用途"><span>点击标签时：</span><button data-add-mode="include" aria-pressed="true">必须包含</button><button data-add-mode="exclude" aria-pressed="false">排除此标签</button><button data-add-mode="or" aria-pressed="false">任一包含（OR）</button></div>
-      <p id="mode-hint" class="hint">${MODE_HINTS.include}</p>
-      <div class="list-meta"><span id="count"></span><span>点击名称添加 · 再点取消</span></div>
-      <div id="results" aria-label="可选标签"></div>
-      <div class="more"><button id="more" hidden>显示更多</button></div>
-      <details data-section="manual"><summary>手动添加标签</summary><div class="manual"><label class="grow">英文标签<input id="manual" placeholder="例如 artist:example artist"></label><label>用途<select id="manual-mode"><option value="include">必须包含</option><option value="exclude">排除此标签</option><option value="or">任一包含（OR）</option></select></label><button id="add-manual">添加</button></div><p class="hint">填写 namespace:tag；只写标签时，需要先选择分类。</p></details>
-      </div></details><details class="block" data-section="selected" open><summary>已选条件 <span id="selection-summary">0 个标签</span></summary><div class="block-content"><div class="selection-title"><h3>已选标签 <span id="selected-count">0</span></h3><button id="clear">清空已选</button></div>
-      <div id="selected"></div></div></details>
-      <label class="keywords">关键词 / 其他搜索语法<input id="keywords" placeholder="可输入多个词，用空格分隔"></label>
-      <div class="query-head"><label for="query">待填入的搜索语句</label><span id="length"></span></div>
-      <textarea id="query" readonly rows="2" spellcheck="false"></textarea><p id="limits" class="hint error"></p>
-      <div class="small-actions"><button id="read-native">读取原搜索栏</button><button id="restore-last" hidden>恢复上次组合</button></div>
-      <details class="block" data-section="presets"><summary>保存常用组合</summary><div class="block-content">
-        <div class="preset-row"><label class="grow">组合名称<input id="preset-name" maxlength="40" placeholder="给当前搜索起个名字"></label><button id="save-preset">保存组合</button></div>
-        <div id="presets"></div>
-      </div></details>
-      <details class="block" data-section="settings"><summary>设置</summary><div class="block-content"><details data-section="site"><summary>站点行为</summary><label class="exact"><input id="gallery-new-tab" type="checkbox" checked> 点击画廊时在新标签页打开</label><label class="exact"><input id="gallery-focus" type="checkbox" checked> 打开画廊后切换到新标签页</label><p id="gallery-focus-hint" class="hint"></p></details>
-      <details data-section="hover"><summary>悬停标签</summary>
-        <label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label>
-        <label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label>
-        <fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset>
-        <fieldset id="hover-thumbnail-settings"><legend>缩略图布局</legend><div class="toolbar">
-          ${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => `
-            <label class="grow">${label}<input id="${id}" type="number" min="${min}" max="${max}" step="1"></label>`).join('')}
-        </div></fieldset>
-        <p class="hint">默认等待 1 秒，支持 0–10 秒。移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p>
-      </details>
-      <details data-section="comments"><summary>评论区设置</summary><label class="exact"><input id="comments-enabled" type="checkbox"> 画廊详情页显示评论区收起按钮</label><label class="exact"><input id="comments-collapsed" type="checkbox"> 打开画廊时默认收起评论区</label><p class="hint">详情页可随时展开或收起；设置在下次打开画廊时生效。</p></details>
-      <details data-section="dictionary"><summary>词库与高级设置</summary>
-        <label class="exact"><input id="exact" type="checkbox" checked> 新添加的标签使用完整名称匹配</label>
-        <div class="dictionary"><div><strong>中英文标签词库</strong><p id="dictionary-info" class="hint"></p></div><button id="update">加载 / 更新完整词库</button><label class="file-button">导入 JSON<input id="import" type="file" accept=".json,application/json"></label></div>
-        <p class="hint">完整词库来自 EhTagTranslation，按需下载，仅保存标签名称。不显示描述或图片，可与 EhSyringe 一起使用。</p>
-        <a href="https://github.com/EhTagTranslation/Database" target="_blank" rel="noopener noreferrer">词库来源及许可：EhTagTranslation · CC BY-NC-SA 3.0</a>
-      </details>
-      <details data-section="reading"><summary>连续阅读设置</summary><label class="exact"><input id="reader-enabled" type="checkbox"> 图片页启用连续阅读</label><div class="reading-options"><label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label><label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label></div><div class="reading-options"><label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label><label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label></div><p class="hint">0 次关闭自动重试；修改后在下次打开图片页时生效。</p></details></div></details>
-    </div><footer><div class="search-actions"><button id="fill" type="button">填入搜索栏</button><button class="primary" id="fill-search" type="button">填入并搜索</button></div><p class="hint">填入仅替换条件；填入并搜索立即执行。</p><p id="status" role="status" aria-live="polite"></p></footer>`;
+    </div>
+    <footer>
+      <p id="limits" class="error"></p><p id="status" role="status" aria-live="polite"></p>
+      <div class="search-actions" id="search-actions"><button id="fill" type="button">填入搜索栏</button><button class="primary" id="fill-search" type="button">填入并搜索</button></div>
+    </footer>`;
   root.append(panel);
   setupSections(root, message => status(message, true));
   setupTheme(root, root.getElementById('theme'), message => status(message, true));
@@ -134,6 +202,33 @@ function mount(input) {
     $('status').textContent = message;
     $('status').classList.toggle('error', error);
   }
+  function showPane(pane) {
+    const editingSearch = pane === 'builder';
+    if ($('builder-pane').hidden === !editingSearch) return;
+    $('builder-pane').hidden = !editingSearch;
+    $('settings-pane').hidden = editingSearch;
+    $('search-actions').hidden = !editingSearch;
+    $('limits').hidden = !editingSearch;
+    $('show-builder').setAttribute('aria-pressed', String(editingSearch));
+    $('show-settings').setAttribute('aria-pressed', String(!editingSearch));
+    $('body').scrollTop = 0;
+    status('');
+  }
+  $('show-builder').addEventListener('click', () => showPane('builder'));
+  $('show-settings').addEventListener('click', () => showPane('settings'));
+  const preferenceButtons = root.querySelectorAll('[data-preference]');
+  for (const button of preferenceButtons) {
+    button.addEventListener('click', () => {
+      if (button.getAttribute('aria-pressed') === 'true') return;
+      for (const option of preferenceButtons) {
+        const selected = option === button;
+        option.setAttribute('aria-pressed', String(selected));
+        $(option.getAttribute('aria-controls')).hidden = !selected;
+      }
+      status('');
+      $('body').scrollTop = 0;
+    });
+  }
   function persist() {
     try { writeStore(STORE, prefs); return true; }
     catch { status('无法保存设置，请检查脚本管理器的存储权限。', true); return false; }
@@ -176,12 +271,11 @@ function mount(input) {
       $('selected').append(empty);
     }
     const groups = new Map();
-    for (const [mode, title, hint] of [['include', '必须包含', MODE_HINTS.include], ['exclude', '排除标签', MODE_HINTS.exclude], ['or', MODE_LABELS.or, MODE_HINTS.or]]) {
-      if (mode === 'or' && !state.selected.some(item => item.mode === mode)) continue;
+    for (const [mode, title] of [['include', '必须包含'], ['exclude', '排除标签'], ['or', MODE_LABELS.or]]) {
+      if (!state.selected.some(item => item.mode === mode)) continue;
       const group = document.createElement('div'); group.className = `selected-group ${mode}`; group.dataset.mode = mode;
       const heading = document.createElement('strong'); heading.textContent = title;
-      const help = document.createElement('p'); help.className = 'hint'; help.textContent = hint;
-      group.append(heading, help); $('selected').append(group); groups.set(mode, group);
+      group.append(heading); $('selected').append(group); groups.set(mode, group);
     }
     for (const item of state.selected) {
       const key = tagKey(item);
@@ -223,7 +317,7 @@ function mount(input) {
     $('more').hidden = results.length <= pageSize;
     if (!results.length) {
       const empty = document.createElement('p'); empty.className = 'empty';
-      empty.textContent = view === 'recent' ? '还没有历史。到“查找新标签”选择，用过的标签会保存在这里。' : '没有匹配项。可加载完整词库，或手动添加英文标签。';
+      empty.textContent = view === 'recent' ? '暂无历史标签。通过“查找”添加的标签会保存在这里。' : '没有匹配项。可在设置中加载完整词库，或手动添加标签。';
       $('results').append(empty);
     }
     const selected = new Map(state.selected.map(item => [tagKey(item), item.mode]));
@@ -328,10 +422,10 @@ function mount(input) {
   renderGalleryFocus();
   const galleryHover = setupGalleryHover(root, displayName);
   for (const [key, name] of Object.entries(NAMESPACES)) {
-    const label = document.createElement('label'); label.className = 'exact';
+    const label = document.createElement('label');
     const checkbox = document.createElement('input'); checkbox.type = 'checkbox'; checkbox.value = key;
     checkbox.dataset.hoverGroup = key;
-    label.append(checkbox, document.createTextNode(`${name} · ${key}`)); $('hover-groups').append(label);
+    label.append(checkbox, document.createTextNode(name)); $('hover-group-checks').append(label);
   }
   function renderHoverSettings() {
     const settings = readUI().hover;
@@ -343,8 +437,8 @@ function mount(input) {
     root.querySelectorAll('[data-hover-group]').forEach(control => { control.checked = settings.groups.includes(control.value); });
   }
   function saveHover(patch) {
-    try { updateUI({ hover: patch }); galleryHover?.refresh(); status('悬停标签设置已保存。'); }
-    catch { status('无法保存悬停标签设置。', true); }
+    try { updateUI({ hover: patch }); galleryHover?.refresh(); status('悬停预览设置已保存。'); }
+    catch { status('无法保存悬停预览设置。', true); }
     renderHoverSettings();
   }
   renderHoverSettings();
@@ -496,8 +590,18 @@ function mount(input) {
     launcher.setAttribute('aria-expanded', String(!prefs.collapsed));
     $('toggle').setAttribute('aria-expanded', String(!prefs.collapsed));
   }
-  $('toggle').addEventListener('click', () => { prefs.collapsed = !prefs.collapsed; collapse(); persist(); });
-  launcher.addEventListener('click', () => { prefs.collapsed = false; collapse(); persist(); });
+  $('toggle').addEventListener('click', () => {
+    prefs.collapsed = true;
+    collapse();
+    launcher.focus({ preventScroll: true });
+    persist();
+  });
+  launcher.addEventListener('click', () => {
+    prefs.collapsed = false;
+    collapse();
+    $('toggle').focus({ preventScroll: true });
+    persist();
+  });
   for (const [key, name] of Object.entries(NAMESPACES)) {
     const option = document.createElement('option'); option.value = key; option.textContent = `${name} · ${key}`; $('namespace').append(option);
   }

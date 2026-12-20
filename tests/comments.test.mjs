@@ -21,11 +21,13 @@ for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': comments tog
     let replies = 0;
     reply.addEventListener('click', () => replies++);
     input.value = '继续编辑的评论';
-    assert.equal(app.toggle().textContent, '收起评论区');
+    assert.equal(app.toggle().getRootNode().querySelector('h2').textContent, '评论');
+    assert.equal(app.toggle().textContent, '收起评论');
     assert.equal(app.toggle().getAttribute('aria-expanded'), 'true');
     app.toggle().click();
     assert.equal(comments.hidden, true);
     assert.equal(app.dom.window.getComputedStyle(comments).display, 'none');
+    assert.equal(app.toggle().textContent, '展开评论');
     assert.equal(app.toggle().getAttribute('aria-expanded'), 'false');
     app.toggle().click();
     assert.equal(comments.hidden, false);

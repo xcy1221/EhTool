@@ -81,6 +81,9 @@ try {
     const thumbnails = preview.locator('#hover-thumbnails .thumbnails');
     await waitForThumbnails(page, 9);
     assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 3, rows: 3, width: 60 });
+    assert.equal(await preview.getAttribute('data-theme'), 'dark');
+    const previewCount = preview.locator('#hover-thumbnail-count');
+    assert.equal(await previewCount.textContent(), '9 张');
     const firstStarts = await page.evaluate(() => {
       return performance.getEntriesByType('resource')
         .filter(entry => new URL(entry.name).pathname.startsWith('/mock-thumbnails/'))
@@ -101,7 +104,7 @@ try {
     const list = await page.locator('.itg').boundingBox(), box = await preview.boundingBox();
     assert.ok(box.x >= list.x + list.width, 'Desktop preview should occupy right blank space');
     await page.mouse.move(box.x + 20, box.y + 80); assert.equal(await preview.isVisible(), true);
-    await tool.locator('[data-section=settings] > summary').click(); await tool.locator('[data-section=hover] > summary').click();
+    await tool.locator('#show-settings').click();
     await tool.locator('[data-hover-group=artist]').uncheck(); await tool.locator('[data-hover-group=parody]').uncheck();
     assert.equal(await preview.locator('[title="artist:sample artist"]').count(), 0);
     const rows = tool.locator('#hover-thumbnail-rows'), columns = tool.locator('#hover-thumbnail-columns');
@@ -111,10 +114,12 @@ try {
     assert.equal(await width.inputValue(), '60');
     await rows.fill('2'); await rows.press('Tab');
     assert.equal(await thumbnails.locator(':scope > *').count(), 6);
+    assert.equal(await previewCount.textContent(), '6 张');
     await columns.fill('5'); await columns.press('Tab');
     await width.fill('48'); await width.press('Tab');
     await waitForThumbnails(page, 10);
     assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 5, rows: 2, width: 48 });
+    assert.equal(await previewCount.textContent(), '10 张');
     assert.ok(thumbnailRequests.has('/mock-thumbnails/page-10.svg'), 'Larger grids should request additional thumbnails');
     assert.equal(requests, 1, 'Changing thumbnail settings should reuse the open gallery details');
     await tool.locator('#hover-delay').fill('0.2'); await tool.locator('#hover-delay').press('Tab');
@@ -123,15 +128,26 @@ try {
     await waitForThumbnails(page, 10);
     await page.screenshot({ path: `test-results/hover-${site}.png` });
     failNinthThumbnail = true;
-    await load(); assert.equal(await tool.locator('#hover-delay').inputValue(), '0.2');
+    await load();
+    await tool.locator('#launcher').click();
+    await tool.locator('#show-settings').click();
+    assert.equal(await tool.locator('#hover-delay').inputValue(), '0.2');
     assert.equal(await tool.locator('[data-hover-group=artist]').isChecked(), false);
     assert.equal(await rows.inputValue(), '2');
     assert.equal(await columns.inputValue(), '5');
     assert.equal(await width.inputValue(), '48');
+    await tool.locator('#toggle').click();
     await page.locator('#cover').hover(); await preview.locator('.tag').first().waitFor();
     await waitForThumbnails(page, 9);
     assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 5, rows: 2, width: 48 });
+    assert.equal(await previewCount.textContent(), '9 张');
     assert.ok(failedThumbnailRequests > 0, 'The failed thumbnail should be requested and removed');
+    await page.mouse.move(5, 5);
+    assert.equal(await preview.isVisible(), true);
+    await page.setViewportSize({ width: 1100, height: 510 });
+    await page.waitForFunction(() => document.getElementById('eh-gallery-hover').dataset.placement === 'bottom');
+    const fallback = await preview.boundingBox();
+    assert.ok(fallback.y > 250 && fallback.y + fallback.height <= 510, 'A narrow side margin should use the bottom corner');
     await page.setViewportSize({ width: 390, height: 844 });
     const mobile = await preview.boundingBox();
     assert.ok(mobile.x >= 0 && mobile.x + mobile.width <= 390 && mobile.y >= 0 && mobile.y + mobile.height <= 844);

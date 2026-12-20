@@ -44,6 +44,8 @@ for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': waits one se
     a.out('thumb', a.doc.getElementById('inside')); a.over('inside'); await a.tick(1);
     assert.equal(a.calls.length, 1); assert.equal(a.calls[0].credentials, 'same-origin'); assert.equal(a.host.hidden, false);
     assert.equal(a.root.getElementById('hover-title').textContent, 'Example gallery');
+    assert.equal(a.host.dataset.theme, 'dark');
+    assert.equal(a.root.querySelectorAll('.gallery-tags dt').length, 4);
     assert.deepEqual([...a.root.querySelectorAll('.tag')].map(tag => tag.title), ['language:chinese', 'artist:example artist', 'parody:original', 'other:full color', 'other:comic']);
     assert.match(a.root.textContent, /中文/); assert.match(a.root.textContent, /全彩/);
     a.out('inside'); assert.equal(a.host.hidden, false, 'Keep the loaded preview readable');
@@ -60,6 +62,8 @@ test('homepage thumbnails start in page order and stop when the preview switches
     a.over('first'); await a.tick(0);
     const preview = a.root.getElementById('hover-thumbnails');
     assert.equal(a.root.getElementById('hover-tags').nextElementSibling, preview);
+    assert.equal(preview.querySelector('h3').textContent, '首页缩略图');
+    assert.equal(a.root.getElementById('hover-thumbnail-count').textContent, '9 张');
     const images = preview.querySelector('.thumbnails').children;
     const [first, second, third] = images;
     assert.equal(images.length, 9);
@@ -183,7 +187,7 @@ test('only search pages and same-site gallery links trigger previews, including 
     assert.equal(a.calls.length, 0);
     a.doc.body.insertAdjacentHTML('beforeend', '<div class="gl1t" id="late"><a href="/g/999/abcdef/?p=2">New gallery</a><span id="cover">Cover</span></div>');
     a.over('cover'); await a.tick(0); assert.equal(a.calls[0].url, 'https://e-hentai.org/g/999/abcdef/');
-    a.tool.getElementById('theme').click(); await flush(); assert.equal(a.host.dataset.theme, 'dark');
+    a.tool.getElementById('theme').click(); await flush(); assert.equal(a.host.dataset.theme, 'light');
   } finally { a.dom.window.close(); }
   for (const path of ['/g/123/abcdef/', '/s/abc/123-1']) {
     const detail = open('e-hentai.org', {}, path);

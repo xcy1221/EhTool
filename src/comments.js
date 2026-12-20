@@ -11,8 +11,9 @@ function setupGalleryComments() {
     const style = ownerDocument.createElement('style');
     style.textContent = COMMENTS_STYLE;
     const bar = ownerDocument.createElement('div');
-    const label = ownerDocument.createElement('span');
-    label.textContent = '画廊评论';
+    bar.className = 'comments-bar';
+    const label = ownerDocument.createElement('h2');
+    label.textContent = '评论';
     const toggle = ownerDocument.createElement('button');
     toggle.type = 'button';
     toggle.id = 'comments-toggle';
@@ -30,7 +31,7 @@ function setupGalleryComments() {
         if (original.display) comments.style.setProperty('display', original.display, original.priority);
         else comments.style.removeProperty('display');
       }
-      toggle.textContent = collapsed ? '展开评论区' : '收起评论区';
+      toggle.textContent = collapsed ? '展开评论' : '收起评论';
       toggle.setAttribute('aria-expanded', String(!collapsed));
     }
     toggle.addEventListener('click', () => { collapsed = !collapsed; render(); });

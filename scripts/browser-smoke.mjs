@@ -9,26 +9,36 @@ import path from 'node:path';
 await mkdir('test-results', { recursive: true });
 const profile = path.resolve('test-results/floating-profile');
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
-const options = { headless: true, viewport: { width: 1200, height: 1100 }, ...(existsSync(edge) ? { executablePath: edge } : {}) };
+const options = { headless: true, serviceWorkers: 'block', viewport: { width: 1200, height: 1100 }, ...(existsSync(edge) ? { executablePath: edge } : {}) };
+const demoOrigin = 'http://127.0.0.1:4174';
 const server = spawn(process.execPath, ['scripts/serve.mjs'], { env: { ...process.env, PORT: '4174' }, stdio: ['ignore', 'pipe', 'inherit'] });
+async function launchDemo() {
+  const browserContext = await chromium.launchPersistentContext(profile, options);
+  await browserContext.route('**/*', route => new URL(route.request().url()).origin === demoOrigin ? route.continue() : route.abort());
+  return browserContext;
+}
+
 let context;
 const errors = [];
 try {
   await Promise.race([once(server.stdout, 'data'), once(server, 'exit').then(() => { throw new Error('Demo server exited before startup'); })]);
-  context = await chromium.launchPersistentContext(profile, options);
+  context = await launchDemo();
   let page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('http://127.0.0.1:4174');
+  await page.goto(demoOrigin);
   await page.evaluate(() => { localStorage.removeItem('eh-search-tool:v1'); localStorage.removeItem('eh-search-tool:ui:v1'); });
   await page.reload();
   const host = page.locator('#eh-search-tool');
+  assert.equal(await host.getAttribute('data-theme'), 'dark');
   await host.locator('#clear').click();
   await host.locator('[data-view=all]').click();
   await host.getByRole('button', { name: '必须包含 language:chinese', exact: true }).click();
   await host.locator('[data-add-mode=exclude]').click();
   await host.getByRole('button', { name: '排除此标签 other:full color', exact: true }).click();
+  await host.locator('[data-section=filters] > summary').click();
   await host.locator('#page-min').fill('20'); await host.locator('#page-max').fill('100'); await host.locator('#rating').selectOption('4');
-  await host.locator('#toggle').click();
+  await host.locator('#toggle').press('Enter');
+  assert.equal(await host.locator('#launcher').evaluate(button => button.getRootNode().activeElement === button), true);
   const native = page.getByRole('searchbox', { name: '原站搜索框', exact: true });
   const typed = 'language:english$ other:"full color$" ';
   await native.pressSequentially(typed);
@@ -36,7 +46,7 @@ try {
   await host.locator('#launcher').click();
   assert.equal(await host.locator('#query').inputValue(), 'language:chinese$ -other:"full color$"');
   assert.equal(await page.getByLabel('原站最少页数', { exact: true }).inputValue(), '');
-  await host.locator('summary').filter({ hasText: '保存常用组合' }).click();
+  await host.locator('[data-section=presets] > summary').click();
   await host.locator('#preset-name').fill('中文阅读');
   await host.locator('#save-preset').click();
   await host.locator('#fill').click();
@@ -54,13 +64,16 @@ try {
   await page.getByRole('button', { name: 'Apply Filter', exact: true }).click();
   assert.match(await page.locator('#submitted').textContent(), /advsearch=1/);
   assert.match(await page.locator('#submitted').textContent(), /f_srdd=4/);
+  await host.locator('#theme').click();
+  assert.equal(await host.getAttribute('data-theme'), 'light');
   await context.close();
-  context = await chromium.launchPersistentContext(profile, options);
+  context = await launchDemo();
   page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
-  await page.goto('http://127.0.0.1:4174');
+  await page.goto(demoOrigin);
   const reopened = page.locator('#eh-search-tool');
   assert.equal(await reopened.locator('h2').textContent(), 'eh工具');
+  assert.equal(await reopened.getAttribute('data-theme'), 'light', 'Manual theme choice should survive browser restart');
   assert.equal(Math.round((await reopened.boundingBox()).width), 540);
   assert.equal(await reopened.locator('.tag-row').count(), 3);
   assert.equal(await reopened.locator('#selected-count').textContent(), '0');
@@ -121,12 +134,21 @@ try {
   assert.equal(await reopened.locator('#lookup').isVisible(), false);
   assert.equal(await reopened.locator('#query').isVisible(), true);
   assert.equal(await reopened.locator('#fill').isVisible(), true);
-  await page.screenshot({ path: 'test-results/desktop-dark.png' });
   await reopened.locator('[data-section=tags] > summary').click();
+  await page.screenshot({ path: 'test-results/desktop-dark.png' });
+  await reopened.locator('#show-settings').click();
+  assert.equal(await reopened.locator('#hover-thumbnail-rows').isVisible(), true);
+  assert.equal(await reopened.locator('#fill').isVisible(), false);
+  await reopened.locator('#tool-panel').screenshot({ path: 'test-results/settings-dark.png' });
+  await reopened.locator('[data-preference=site]').click();
+  assert.equal(await reopened.locator('#gallery-new-tab').isVisible(), true);
+  assert.equal(await reopened.locator('#hover-thumbnail-rows').isVisible(), false);
+  await reopened.locator('#show-builder').click();
+  assert.equal(await reopened.locator('#query').inputValue(), orQuery);
   await reopened.locator('#theme').click();
   async function checkSearchButtons() {
     const fill = await reopened.locator('#fill').boundingBox(), search = await reopened.locator('#fill-search').boundingBox();
-    assert.ok(Math.abs(fill.width - search.width) < 1, 'Footer buttons must share width equally');
+    assert.ok(Math.abs(search.width - 1.24 * fill.width) < 1, 'Search must have the wider footer button');
     assert.equal(fill.y, search.y, 'Footer buttons must stay on one row');
   }
   await checkSearchButtons();
@@ -140,7 +162,7 @@ try {
   await reopened.locator('#fill').click();
   assert.equal(await reopened.locator('#launcher').isVisible(), true, 'Mobile fill should reveal native form');
   assert.deepEqual(errors, []);
-  console.log('Browser passed: direct search, equal footer buttons, gallery comments, native filters, persistent history, mobile layout.');
+  console.log('Browser passed: direct search, search and settings navigation, gallery comments, native filters, persistent history and theme, mobile layout.');
 } finally {
   await context?.close();
   server.kill();

@@ -88,8 +88,14 @@ function setupGalleryHover(toolRoot, displayName) {
   const style = document.createElement('style'); style.textContent = HOVER_STYLE;
   root.append(style);
   const panel = document.createElement('section'); panel.setAttribute('aria-label', '画廊悬停预览');
-  panel.innerHTML = '<header><h2 id="hover-title">画廊预览</h2><button type="button" id="hover-close" aria-label="关闭画廊预览">×</button></header><div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>';
+  panel.innerHTML = `
+    <header>
+      <div class="gallery-heading"><span class="eyebrow">画廊预览</span><h2 id="hover-title"></h2></div>
+      <button type="button" id="hover-close" aria-label="关闭画廊预览">×</button>
+    </header>
+    <div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>`;
   root.append(panel);
+  const title = root.getElementById('hover-title');
   const content = root.getElementById('hover-content');
   const tagList = root.getElementById('hover-tags');
   function syncTheme() { host.dataset.theme = toolRoot.host.dataset.theme || readUI().theme; }
@@ -99,37 +105,48 @@ function setupGalleryHover(toolRoot, displayName) {
   function place() {
     const list = document.querySelector('.itg');
     const gap = list ? window.innerWidth - list.getBoundingClientRect().right - 24 : 320;
-    host.style.width = `${Math.min(360, Math.max(220, gap < 220 ? 280 : gap))}px`;
+    const bottom = window.innerWidth <= 900 || gap < 220;
+    host.dataset.placement = bottom ? 'bottom' : 'side';
+    host.style.width = `${bottom ? 320 : Math.min(360, gap)}px`;
+  }
+  function setTitle(text) {
+    title.textContent = text;
+    title.title = text;
   }
   function message(text) { tagList.textContent = text; }
   function renderTags(info) {
-    tagList.replaceChildren();
-    let count = 0;
+    const list = document.createElement('dl');
+    list.className = 'gallery-tags';
     for (const namespace of config.groups) {
       const tags = info.tags.filter(tag => tag.namespace === namespace);
       if (!tags.length) continue;
-      const group = document.createElement('div'); group.className = 'tag-group';
-      const heading = document.createElement('h3'); heading.textContent = NAMESPACES[namespace];
-      const chips = document.createElement('div'); chips.className = 'tags';
+      const heading = document.createElement('dt'); heading.textContent = NAMESPACES[namespace];
+      const chips = document.createElement('dd'); chips.className = 'tags';
       for (const tag of tags) {
         const chip = document.createElement('span'); chip.className = 'tag';
-        chip.textContent = displayName(tag); chip.title = tagKey(tag); chips.append(chip); count++;
+        chip.textContent = displayName(tag); chip.title = tagKey(tag); chips.append(chip);
       }
-      group.append(heading, chips); tagList.append(group);
+      list.append(heading, chips);
     }
-    if (!count) message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停标签”中勾选。');
+    if (list.childElementCount) tagList.replaceChildren(list);
+    else message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停预览”中勾选。');
   }
   function render(info) {
-    root.getElementById('hover-title').textContent = info.title;
+    setTitle(info.title);
     renderTags(info);
     renderThumbnails(info.thumbnails);
+  }
+  function updateThumbnailCount(preview) {
+    const count = preview.grid.childElementCount;
+    preview.countLabel.textContent = `${count} 张`;
+    preview.element.hidden = count === 0;
   }
   function createThumbnail({ src, sprite, index }, preview) {
     const label = `第 ${index} 页缩略图`;
     const item = document.createElement(sprite ? 'canvas' : 'img');
     function removeFailedImage() {
       item.remove();
-      preview.element.hidden = !preview.grid.childElementCount;
+      updateThumbnailCount(preview);
     }
     if (!sprite) {
       item.decoding = 'async';
@@ -162,11 +179,14 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!thumbnails.length) return;
     if (!thumbnailPreview) {
       const element = document.createElement('div'); element.id = 'hover-thumbnails';
-      const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
+      const header = document.createElement('div'); header.className = 'thumbnail-heading';
+      const heading = document.createElement('h3'); heading.textContent = '首页缩略图';
+      const countLabel = document.createElement('span'); countLabel.id = 'hover-thumbnail-count';
+      header.append(heading, countLabel);
       const grid = document.createElement('div'); grid.className = 'thumbnails';
-      element.append(heading, grid);
+      element.append(header, grid);
       content.append(element);
-      thumbnailPreview = { element, grid, items: [], sprites: new Map(), next: 0, timer: null };
+      thumbnailPreview = { element, grid, countLabel, items: [], sprites: new Map(), next: 0, timer: null };
     }
     const preview = thumbnailPreview;
     const { thumbnailRows, thumbnailColumns, thumbnailWidth } = config;
@@ -180,7 +200,7 @@ function setupGalleryHover(toolRoot, displayName) {
       preview.items.push(entry);
       preview.grid.append(entry.item);
     }
-    preview.element.hidden = !preview.grid.childElementCount;
+    updateThumbnailCount(preview);
     if (preview.timer === null) startThumbnails(preview);
   }
   function hide() {
@@ -213,7 +233,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (ticket !== revision || !gallery.element.isConnected) return;
     place(); host.hidden = false; current = null;
     content.scrollTop = 0;
-    root.getElementById('hover-title').textContent = gallery.title;
+    setTitle(gallery.title);
     if (cache.has(gallery.url)) {
       current = cache.get(gallery.url); cache.delete(gallery.url); cache.set(gallery.url, current); render(current); return;
     }

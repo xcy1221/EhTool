@@ -8,6 +8,12 @@ const script = await readFile('dist/eh-search-tool.user.js', 'utf8');
 const edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const browser = await chromium.launch({ headless: true, ...(existsSync(edge) ? { executablePath: edge } : {}) });
 const errors = [];
+async function newContext(options) {
+  const context = await browser.newContext(options);
+  // Specific fixtures registered later take precedence over the offline fallback.
+  await context.route('**/*', route => route.abort());
+  return context;
+}
 function source(index, origin) { return origin + '/s/token' + index + '/123-' + index; }
 function dimensions(index) { return index === 10 ? [600, 1600] : [800, 1200]; }
 function html(index, origin, broken = false, total = 22) {
@@ -34,7 +40,7 @@ async function sampleMotion(scroll) {
 }
 try {
   for (const origin of ['https://e-hentai.org', 'https://exhentai.org']) {
-    const context = await browser.newContext({ viewport: { width: 1200, height: 1100 } });
+    const context = await newContext({ viewport: { width: 1200, height: 1100 } });
     await context.addInitScript(()=>localStorage.setItem('eh-search-tool:ui:v1',JSON.stringify({reader:{imageRetries:0}})));
     const page = await context.newPage();
     page.setDefaultTimeout(10000);
@@ -69,7 +75,7 @@ try {
     await page.waitForFunction(() => document.querySelector('#eh-continuous-reader').shadowRoot.querySelectorAll('figure[data-state=loaded]').length === 9);
     assert.equal(await host.getAttribute('data-first'), '3');
     assert.equal(await host.getAttribute('data-last'), '11');
-    assert.equal(await host.getAttribute('data-theme'), origin.includes('exhentai') ? 'dark' : 'light');
+    assert.equal(await host.getAttribute('data-theme'), 'dark');
     assert.ok(metadata.every(index => index >= 3 && index <= 11));
     assert.ok(maxInflight <= 2, 'Metadata requests exceed concurrency limit');
     assert.deepEqual(await host.locator('figure').evaluateAll(figures => figures.map(figure => Number(figure.dataset.page))), [3,4,5,6,7,8,9,10,11]);
@@ -77,6 +83,11 @@ try {
     assert.ok(Math.abs(await position() - await host.locator('#reader-scroll').evaluate(el => el.getBoundingClientRect().top) - 8) < 2, 'Prepending moved the opened image');
     await page.screenshot({ path: 'test-results/reader-default-' + (origin.includes('exhentai') ? 'ex' : 'eh') + '.png' });
     const active = page.url();
+    await host.locator('#reader-next').click();
+    await page.waitForFunction(() => document.getElementById('eh-continuous-reader').shadowRoot.getElementById('reader-progress').textContent === '第 7 张 / 22');
+    await host.locator('#reader-prev').click();
+    await page.waitForFunction(() => document.getElementById('eh-continuous-reader').shadowRoot.getElementById('reader-progress').textContent === '第 6 张 / 22');
+    await host.locator('#reader-scroll').focus();
     await page.keyboard.press('ArrowDown');
     assert.equal(await page.evaluate(() => window.nativeKeyEvents || 0), 0);
     assert.equal(page.url(), active);
@@ -102,7 +113,11 @@ try {
     const top = await host.locator('[data-page="7"]').evaluate(el => el.getBoundingClientRect().top);
     assert.ok(Math.abs(top - await host.locator('#reader-scroll').evaluate(el => el.getBoundingClientRect().top)) < 2, 'Reversing and prepending moved the visible image');
     await host.locator('#reader-theme').click();
+    assert.equal(await host.getAttribute('data-theme'), 'light');
     await host.locator('[data-section="reader-settings"] > summary').click();
+    const settingsBox = await host.locator('.reader-settings').boundingBox();
+    const readingBox = await host.locator('#reader-scroll').boundingBox();
+    assert.ok(settingsBox.x >= readingBox.x + readingBox.width, 'Desktop settings should sit beside the reading area');
     await host.locator('#reader-width').fill('700'); await host.locator('#reader-width').press('Tab');
     await page.waitForTimeout(60);
     assert.equal(Math.round((await host.locator('[data-page="7"]').boundingBox()).width), 700);
@@ -159,6 +174,8 @@ try {
     await page.screenshot({ path: 'test-results/reader-auto-settings.png' });
     const autoBox = await autoSettings.locator('.reader-settings').boundingBox();
     assert.ok(autoBox.x >= 0 && autoBox.x + autoBox.width <= 390 && autoBox.y + autoBox.height <= 844);
+    const toolbarBox = await host.locator('.reader-bar').boundingBox();
+    assert.ok(autoBox.y >= toolbarBox.y + toolbarBox.height, 'Mobile settings must open below the wrapped toolbar');
     await autoSettings.locator('summary').click();
     const smoothStart = await host.locator('#reader-scroll').evaluate(el => el.scrollTop);
     await auto.click();
@@ -227,7 +244,7 @@ try {
   }
 
   for (const mode of ['page', 'smooth']) {
-    const context = await browser.newContext({ viewport: { width: 800, height: 700 } });
+    const context = await newContext({ viewport: { width: 800, height: 700 } });
     await context.addInitScript(mode => localStorage.setItem('eh-search-tool:ui:v1', JSON.stringify({ reader: { ahead: 2, behind: 1, autoLoop: true, autoMode: mode, autoInterval: 1, autoSpeed: 1000 } })), mode);
     const page = await context.newPage(), origin = 'https://e-hentai.org', metadata = [], images = [];
     page.setDefaultTimeout(10000); page.on('pageerror', error => errors.push(error.message));
@@ -289,7 +306,7 @@ try {
 
   // Image paging must wait for its next image and align even a short final image.
   {
-    const context = await browser.newContext({ viewport: { width: 800, height: 700 } });
+    const context = await newContext({ viewport: { width: 800, height: 700 } });
     await context.addInitScript(() => localStorage.setItem('eh-search-tool:ui:v1', JSON.stringify({ reader: { ahead: 0, behind: 0, autoInterval: 1, scale: 50 } })));
     const page = await context.newPage(), origin = 'https://e-hentai.org', heights = [0, 1600, 400, 200];
     page.setDefaultTimeout(10000); page.on('pageerror', error => errors.push(error.message));
@@ -333,7 +350,7 @@ try {
 
   // No manual preloading: wait at an unloaded/failed image, then continue after retry.
   {
-    const context = await browser.newContext({ viewport: { width: 800, height: 600 } });
+    const context = await newContext({ viewport: { width: 800, height: 600 } });
     await context.addInitScript(() => localStorage.setItem('eh-search-tool:ui:v1', JSON.stringify({ reader: { ahead: 0, behind: 0, imageRetries: 0, autoMode: 'smooth', autoSpeed: 1000 } })));
     const page = await context.newPage(), origin = 'https://e-hentai.org';
     page.setDefaultTimeout(10000);
@@ -379,7 +396,7 @@ try {
   }
 
   for(const mode of ['loaded','pending','automatic','manual','configured']) {
-    const context=await browser.newContext({viewport:{width:1000,height:900}});
+    const context=await newContext({viewport:{width:1000,height:900}});
     await context.addInitScript(({mode})=>{
       localStorage.setItem('eh-search-tool:ui:v1',JSON.stringify({reader:{ahead:0,behind:0,imageRetries:mode==='manual'?0:mode==='configured'?2:1,retryInterval:mode==='configured'?1:0}}));
     },{mode});

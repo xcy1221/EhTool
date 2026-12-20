@@ -95,12 +95,56 @@ function setupContinuousReader() {
   function start() {
     try { initial = parseReaderPage(document, location.href); } catch {}
     host.classList.remove('inactive');
-    root.innerHTML = '<style>' + READER_STYLE + '</style>' +
-      '<header><strong>连续阅读</strong><span id="reader-progress" role="status"></span><a id="reader-gallery">画廊</a><button id="reader-theme"></button>' +
-      '<button id="reader-auto-toggle" aria-pressed="false">自动翻页</button>' +
-      '<details data-section="reader-settings"><summary>设置</summary><div class="reader-settings"><h3>自动翻页</h3><label>翻页方式<select id="reader-auto-mode"><option value="page">整页翻页</option><option value="smooth">平滑翻页</option></select></label><label>自动循环画廊<input id="reader-auto-loop" type="checkbox"></label><label id="reader-auto-interval-label">翻页 / 循环间隔（秒）<input id="reader-auto-interval" type="number" min="1" max="300"></label><label id="reader-auto-speed-unit-label">速度单位<select id="reader-auto-speed-unit"><option value="pixels">像素/秒</option><option value="seconds">秒/页</option></select></label><label id="reader-auto-speed-label">速度（像素/秒）<input id="reader-auto-speed" type="number" min="10" max="1000"></label><label id="reader-auto-page-seconds-label">速度（秒/页）<input id="reader-auto-page-seconds" type="number" min="1" max="300"></label><p class="reader-hint">整页逐张贴顶；平滑“秒/页”按一屏计。开启循环后，到末尾等待上述间隔再回首图；关闭则停止。手动操作或切到后台暂停。</p>' +
-      '<h3>图片与缓存</h3><label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label><label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label><label>最大宽度<input id="reader-width" type="number" min="320" max="2400" step="10"></label><label>显示比例（%）<input id="reader-scale" type="number" min="25" max="200" step="5"></label><p class="reader-hint">相对适配宽度缩放，仅调整图片；放大后可横向滚动。末尾预加载会接续首部，共用上述张数。</p><label>图片间距<input id="reader-gap" type="number" min="0" max="40"></label><label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label><label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label><p class="reader-hint">0 次关闭自动重试；手动重试立即执行。</p><p id="reader-status" role="status"></p></div></details>' +
-      '<button id="reader-close">返回原页</button></header><main id="reader-scroll" tabindex="0" aria-label="纵向连续阅读"><div id="reader-pages"></div></main>';
+    root.innerHTML = `<style>${READER_STYLE}</style>
+      <header class="reader-bar">
+        <div class="reader-heading">
+          <a id="reader-gallery">‹ 画廊</a>
+          <h1>连续阅读</h1><span id="reader-progress" role="status"></span>
+        </div>
+        <div class="reader-actions">
+          <div class="reader-pagination" role="group" aria-label="逐页浏览">
+            <button id="reader-prev" type="button" aria-label="上一页" title="上一页" disabled>‹</button>
+            <button id="reader-next" type="button" aria-label="下一页" title="下一页" disabled>›</button>
+          </div>
+          <button id="reader-auto-toggle" type="button" aria-pressed="false">自动翻页</button>
+          <details data-section="reader-settings">
+            <summary aria-controls="reader-settings">阅读设置</summary>
+            <aside id="reader-settings" class="reader-settings" aria-labelledby="reader-settings-title">
+              <h2 id="reader-settings-title">阅读设置</h2>
+              <section>
+                <h3>自动翻页</h3>
+                <label>翻页方式<select id="reader-auto-mode"><option value="page">整页翻页</option><option value="smooth">平滑翻页</option></select></label>
+                <label>自动循环画廊<input id="reader-auto-loop" type="checkbox"></label>
+                <label id="reader-auto-interval-label">翻页 / 循环间隔（秒）<input id="reader-auto-interval" type="number" min="1" max="300"></label>
+                <label id="reader-auto-speed-unit-label">速度单位<select id="reader-auto-speed-unit"><option value="pixels">像素/秒</option><option value="seconds">秒/页</option></select></label>
+                <label id="reader-auto-speed-label">速度（像素/秒）<input id="reader-auto-speed" type="number" min="10" max="1000"></label>
+                <label id="reader-auto-page-seconds-label">速度（秒/页）<input id="reader-auto-page-seconds" type="number" min="1" max="300"></label>
+                <p class="reader-hint">整页逐张贴顶，平滑翻页按一屏计算秒数。开启循环后，到末尾等待上述间隔再回首图。手动操作或切到后台时暂停。</p>
+              </section>
+              <section>
+                <h3>图片与缓存</h3>
+                <label>显示比例（%）<input id="reader-scale" type="number" min="25" max="200"></label>
+                <input id="reader-scale-slider" type="range" min="25" max="200" aria-label="调整图片显示比例">
+                <label>最大宽度<input id="reader-width" type="number" min="320" max="2400" step="10"></label>
+                <label>图片间距<input id="reader-gap" type="number" min="0" max="40"></label>
+                <label>沿方向预加载<input id="reader-ahead" type="number" min="0" max="20"></label>
+                <label>反方向保留<input id="reader-behind" type="number" min="0" max="20"></label>
+                <p class="reader-hint">图片可按适配宽度缩放，放大后可横向滚动。末尾预加载从首图接续，共用上述张数。</p>
+              </section>
+              <section>
+                <h3>加载重试</h3>
+                <label>自动重试次数<input id="reader-retries" type="number" min="0" max="20"></label>
+                <label>重试间隔（秒）<input id="reader-retry-interval" type="number" min="0" max="300"></label>
+                <p class="reader-hint">0 次关闭自动重试。手动重试立即执行。</p>
+              </section>
+              <p id="reader-status" role="status"></p>
+            </aside>
+          </details>
+          <button id="reader-theme" type="button"></button>
+          <button id="reader-close" type="button">返回原页</button>
+        </div>
+      </header>
+      <main id="reader-scroll" tabindex="0" aria-label="纵向连续阅读"><div id="reader-pages"></div></main>`;
     const $ = id => root.getElementById(id);
     const scroll = $('reader-scroll'), list = $('reader-pages');
     const gallery = $('reader-gallery');
@@ -115,7 +159,7 @@ function setupContinuousReader() {
     let bounds = readerBounds(initial.index, initial.index, direction, config, total);
     let windowIndices = readerWindow(initial.index, initial.index, direction, config, total);
     const records = new Map(), tasks = new Map();
-    let viewAnchor = null, viewWidth = scroll.clientWidth;
+    let viewAnchor = null, viewWidth = scroll.clientWidth, viewCenter = 0.5;
     function ordered() { return [...records.values()].sort((a, b) => a.index - b.index); }
     function inside(index) { return windowIndices.has(index); }
     function visible() {
@@ -322,6 +366,7 @@ function setupContinuousReader() {
       const anchorRect = records.get(range.first)?.element.getBoundingClientRect();
       if (anchorRect?.height) viewAnchor = { index: range.first, fraction: (scroll.getBoundingClientRect().top - anchorRect.top) / anchorRect.height };
       viewWidth = scroll.clientWidth;
+      viewCenter = (scroll.scrollLeft + viewWidth / 2) / (scroll.scrollWidth || 1);
       // Automatic reading needs a next image even when manual preloading is disabled.
       const loadingConfig = autoRunning ? { ...config, ahead: Math.max(1, config.ahead) } : config;
       bounds = readerBounds(range.first, range.last, direction, loadingConfig, total);
@@ -329,6 +374,8 @@ function setupContinuousReader() {
       host.dataset.direction = direction > 0 ? 'down' : 'up';
       host.dataset.first = bounds.first; host.dataset.last = bounds.last;
       $('reader-progress').textContent = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
+      $('reader-prev').disabled = !adjacentPage(range.first, -1);
+      $('reader-next').disabled = !adjacentPage(range.first, 1);
       neighbors();
       for (const [index, task] of tasks) if (!inside(index)) { task.cancel(); tasks.delete(index); }
       for (const record of records.values()) if (!inside(record.index)) {
@@ -447,6 +494,25 @@ function setupContinuousReader() {
       if (Math.abs(delta) > 1) direction = delta > 0 ? 1 : -1;
       lastTop = scroll.scrollTop; schedule();
     }
+    function adjacentPage(index, step) {
+      const adjacentIndex = index + step;
+      const current = records.get(index);
+      const url = records.get(adjacentIndex)?.url || (step === -1 ? current?.info?.prev : current?.info?.next);
+      return url ? { index: adjacentIndex, url } : null;
+    }
+    function goToAdjacentPage(step) {
+      const adjacent = adjacentPage(visible().first, step);
+      if (!adjacent) return;
+      onManualScroll();
+      const page = add(adjacent.index, adjacent.url);
+      if (!page.element.isConnected) mount(page);
+      if (!page.element.isConnected) return;
+      const distance = page.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      scroll.scrollBy({ top: distance, behavior: 'auto' });
+      onScroll();
+    }
+    $('reader-prev').addEventListener('click', () => goToAdjacentPage(-1));
+    $('reader-next').addEventListener('click', () => goToAdjacentPage(1));
     function onKey(event) {
       const target = event.composedPath()[0];
       if (event.ctrlKey || event.metaKey || event.altKey || target?.matches?.('input, select, textarea, button, summary, a') || target?.isContentEditable) return;
@@ -459,9 +525,7 @@ function setupContinuousReader() {
       else if (key === 'home') amount = -scroll.scrollTop;
       else if (key === 'end') amount = scroll.scrollHeight;
       else if (['arrowleft', 'arrowright', 'a', 'd'].includes(key)) {
-        const index = visible().first + (['arrowleft', 'a'].includes(key) ? -1 : 1);
-        const page = records.get(index);
-        if (page) amount = page.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        goToAdjacentPage(['arrowleft', 'a'].includes(key) ? -1 : 1);
       } else if (key === 'r') {
         const record = records.get(visible().first);
         if (record) retryRecord(record);
@@ -488,6 +552,7 @@ function setupContinuousReader() {
     function onResize() {
       resetAutoClock();
       const saved = viewAnchor, widthChanged = scroll.clientWidth !== viewWidth;
+      host.style.setProperty('--reader-panel-height', `${Math.max(0, scroll.clientHeight - 12)}px`);
       applyConfig();
       const page = saved && records.get(saved.index)?.element;
       if (widthChanged && page) {
@@ -495,6 +560,7 @@ function setupContinuousReader() {
         scroll.scrollTop += rect.top - scroll.getBoundingClientRect().top + saved.fraction * rect.height;
         lastTop = scroll.scrollTop;
       }
+      if (widthChanged) scroll.scrollLeft = viewCenter * scroll.scrollWidth - scroll.clientWidth / 2;
       viewWidth = scroll.clientWidth;
     }
     function showAutoMode() {
@@ -525,6 +591,13 @@ function setupContinuousReader() {
         } catch { showAutoMode(); $('reader-status').textContent = '无法保存阅读设置。'; }
       });
     }
+    const scaleSlider = $('reader-scale-slider');
+    scaleSlider.value = config.scale;
+    scaleSlider.addEventListener('change', () => {
+      const scale = $('reader-scale');
+      scale.value = scaleSlider.value;
+      scale.dispatchEvent(new Event('change'));
+    });
     for (const [id, key, min, max] of [['reader-ahead', 'ahead', 0, 20], ['reader-behind', 'behind', 0, 20], ['reader-width', 'maxWidth', 320, 2400], ['reader-scale', 'scale', 25, 200], ['reader-gap', 'gap', 0, 40], ['reader-retries', 'imageRetries', 0, 20], ['reader-retry-interval', 'retryInterval', 0, 300], ['reader-auto-interval', 'autoInterval', 1, 300], ['reader-auto-speed', 'autoSpeed', 10, 1000], ['reader-auto-page-seconds', 'autoPageSeconds', 1, 300]]) {
       $(id).value = config[key];
       $(id).addEventListener('change', () => {
@@ -537,7 +610,8 @@ function setupContinuousReader() {
           else { resetAutoClock(); applyConfig(key === 'scale' || key === 'maxWidth'); }
           $('reader-status').textContent = '已保存并应用。';
         }
-        catch { $('reader-status').textContent = '无法保存阅读设置。'; }
+        catch { $(id).value = config[key]; $('reader-status').textContent = '无法保存阅读设置。'; }
+        if (key === 'scale') scaleSlider.value = config.scale;
       });
     }
     stop = () => {

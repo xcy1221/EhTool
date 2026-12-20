@@ -289,22 +289,40 @@ test('pages without a native search form stay untouched', () => {
 test('theme and independent sections persist across sites without replacing search data', async () => {
   const app = setup();
   try {
-    assert.equal(app.root.host.dataset.theme, 'light');
+    assert.equal(app.root.host.dataset.theme, 'dark');
     app.clickTag('language:chinese');
     app.$('theme').click();
     const tags = app.root.querySelector('[data-section=tags]'); tags.open = false;
     await new Promise(resolve => app.window.setTimeout(resolve, 10));
     assert.equal(app.store.get('eh-search-tool:ui:v1').sections.tags, false);
-    assert.equal(app.store.get('eh-search-tool:ui:v1').theme, 'dark');
+    assert.equal(app.store.get('eh-search-tool:ui:v1').theme, 'light');
     assert.equal(app.$('selection-summary').textContent, '1 个标签');
+    app.$('show-settings').click();
+    assert.equal(app.$('settings-pane').hidden, false);
+    assert.equal(app.$('builder-pane').hidden, true);
+    assert.equal(app.$('search-actions').hidden, true);
+    assert.equal(app.$('preferences-hover').hidden, false);
+    assert.ok(app.$('hover-thumbnail-settings').compareDocumentPosition(app.$('hover-groups')) & app.window.Node.DOCUMENT_POSITION_FOLLOWING);
+    const reading = app.root.querySelector('[data-preference=reading]');
+    reading.click();
+    assert.equal(reading.getAttribute('aria-pressed'), 'true');
+    assert.equal(app.$('preferences-reading').hidden, false);
+    assert.equal(app.$('preferences-hover').hidden, true);
     app.$('reader-ahead').value = '8'; app.$('reader-ahead').dispatchEvent(new app.window.Event('change'));
-    app.$('toggle').click(); app.$('launcher').click();
+    app.$('show-builder').click();
+    assert.equal(app.$('builder-pane').hidden, false);
+    assert.equal(app.$('search-actions').hidden, false);
+    assert.equal(app.$('query').value, 'language:chinese$');
+    app.$('toggle').click();
+    assert.equal(app.root.activeElement, app.$('launcher'));
+    app.$('launcher').click();
+    assert.equal(app.root.activeElement, app.$('toggle'));
     assert.equal(tags.open, false);
     assert.equal(app.store.get('eh-search-tool:v1').history.length, 1);
   } finally { app.dom.window.close(); }
   const reopened = setup('https://exhentai.org/', app.store);
   try {
-    assert.equal(reopened.root.host.dataset.theme, 'dark');
+    assert.equal(reopened.root.host.dataset.theme, 'light');
     assert.equal(reopened.root.querySelector('[data-section=tags]').open, false);
     assert.equal(reopened.$('reader-ahead').value, '8');
     reopened.$('clear').click();

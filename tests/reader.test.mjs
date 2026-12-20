@@ -228,6 +228,7 @@ test('auto paging settings validate, persist and never resume without a user act
 test('reader image scale validates and persists without changing the original image or browser zoom', () => {
   const app = open(1, { reader: { scale: 0 } });
   const field = () => app.root.getElementById('reader-scale');
+  const slider = () => app.root.getElementById('reader-scale-slider');
   function change(value) { field().value = value; field().dispatchEvent(new app.window.Event('change')); }
   try {
     assert.equal(field().value, '100');
@@ -236,11 +237,37 @@ test('reader image scale validates and persists without changing the original im
     assert.equal(field().value, '75');
     assert.equal(app.store.get(storeKey).reader.scale, 75);
     assert.equal(app.root.querySelector('figure').style.width, '300px');
+    assert.equal(slider().value, '75');
+    slider().value = '80';
+    slider().dispatchEvent(new app.window.Event('change'));
+    assert.equal(field().value, '80');
+    assert.equal(app.store.get(storeKey).reader.scale, 80);
+    assert.equal(app.root.querySelector('figure').style.width, '320px');
     assert.equal(app.window.document.documentElement.style.getPropertyValue('zoom'), '');
     app.root.getElementById('reader-close').click();
     assert.equal(app.native.getAttribute('width'), '400');
     app.root.getElementById('reader-start').click();
-    assert.equal(field().value, '75');
+    assert.equal(field().value, '80');
+    assert.equal(slider().value, '80');
+  } finally { app.close(); }
+});
+
+test('reader page controls navigate with preloading turned off and respect gallery boundaries', async () => {
+  const app = open(1, { reader: { ahead: 0, behind: 0 } });
+  const previous = app.root.getElementById('reader-prev');
+  const next = app.root.getElementById('reader-next');
+  app.scroll.scrollBy = ({ top }) => { app.scroll.scrollTop += top; };
+  try {
+    await until(() => !next.disabled);
+    assert.equal(previous.disabled, true);
+    assert.deepEqual(app.requests, []);
+    next.click();
+    await until(() => app.root.querySelector('[data-page="2"]')?.dataset.state === 'loaded');
+    assert.deepEqual(app.requests.map(request => request.index), [2]);
+    assert.equal(app.root.getElementById('reader-progress').textContent, '第 2 张 / 20');
+    previous.click();
+    await until(() => previous.disabled);
+    assert.equal(app.root.getElementById('reader-progress').textContent, '第 1 张 / 20');
   } finally { app.close(); }
 });
 

@@ -20,8 +20,11 @@ const header = `// ==UserScript==
 // @downloadURL  https://raw.githubusercontent.com/xcy1221/EhTool/main/dist/eh-search-tool.user.js
 // ==/UserScript==
 `;
-const [core, config, links, hover, reader, comments, app, theme, css, readerCss, commentsCss, hoverCss] = await Promise.all(['src/core.js', 'src/config.js', 'src/gallery-links.js', 'src/gallery-hover.js', 'src/reader.js', 'src/comments.js', 'src/app.js', 'src/theme.css', 'src/style.css', 'src/reader.css', 'src/comments.css', 'src/gallery-hover.css'].map(path => readFile(path, 'utf8')));
+const [core, config, links, hover, reader, comments, app, theme, css, readerCss, commentsCss, hoverCss, brandIcon] = await Promise.all([
+  'src/core.js', 'src/config.js', 'src/gallery-links.js', 'src/gallery-hover.js', 'src/reader.js', 'src/comments.js', 'src/app.js',
+  'src/theme.css', 'src/style.css', 'src/reader.css', 'src/comments.css', 'src/gallery-hover.css', 'assets/brand/project-icon.svg',
+].map(path => readFile(path, 'utf8')));
 await mkdir('dist', { recursive: true });
-await writeFile('dist/eh-search-tool.user.js', `${header}\n(() => {\n'use strict';\n${core}\n${config}\n${links}\n${hover}\n${reader}\n${comments}\nconst STYLE = ${JSON.stringify(theme + '\n' + css)};\nconst READER_STYLE = ${JSON.stringify(theme + '\n' + readerCss)};\nconst COMMENTS_STYLE = ${JSON.stringify(theme + '\n' + commentsCss)};\nconst HOVER_STYLE = ${JSON.stringify(theme + '\n' + hoverCss)};\n${app}\n})();\n`);
+await writeFile('dist/eh-search-tool.user.js', `${header}\n(() => {\n'use strict';\n${core}\n${config}\n${links}\n${hover}\n${reader}\n${comments}\nconst STYLE = ${JSON.stringify(theme + '\n' + css)};\nconst READER_STYLE = ${JSON.stringify(theme + '\n' + readerCss)};\nconst COMMENTS_STYLE = ${JSON.stringify(theme + '\n' + commentsCss)};\nconst HOVER_STYLE = ${JSON.stringify(theme + '\n' + hoverCss)};\nconst BRAND_ICON = ${JSON.stringify(brandIcon.trim())};\n${app}\n})();\n`);
 await writeFile('dist/eh-search-tool.meta.js', header);
 console.log('Built userscript and update metadata (' + version + ')');

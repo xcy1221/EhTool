@@ -1,5 +1,4 @@
 const STORE = 'eh-search-tool:v1';
-const SITE_THEME = location.hostname === 'exhentai.org' ? 'dark' : 'light';
 const UI_STORE = 'eh-search-tool:ui:v1';
 const READER_DEFAULTS = Object.freeze({ enabled: true, ahead: 5, behind: 3, concurrency: 2, imageRetries: 1, retryInterval: 3, timeout: 15000, maxWidth: 1100, scale: 100, gap: 8, autoMode: 'page', autoInterval: 5, autoSpeed: 40, autoSpeedUnit: 'pixels', autoPageSeconds: 20, autoLoop: false });
 const HOVER_THUMBNAIL_FIELDS = Object.freeze({
@@ -29,7 +28,7 @@ function readUI() {
     thumbnails[key] = boundedNumber(hover?.[key], defaultValue, min, max);
   }
   return {
-    theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : SITE_THEME,
+    theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : 'dark',
     sections: raw?.sections && typeof raw.sections === 'object' ? raw.sections : {},
     comments: { enabled: raw?.comments?.enabled !== false, collapsed: raw?.comments?.collapsed === true },
     hover: {

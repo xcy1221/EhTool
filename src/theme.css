@@ -1,16 +1,20 @@
 :host {
-  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;
-  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;
-  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;
-  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;
-  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;
-  color-scheme:light;
-}
-:host([data-theme=dark]) {
-  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;
-  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;
-  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;
-  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;
-  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;
+  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;
+  --subtle:#2b3242; --border:#414c60; --hover:#30394a;
+  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;
+  --selection:#303e58; --selection-border:#687eab;
+  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;
+  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;
+  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;
   color-scheme:dark;
+}
+:host([data-theme=light]) {
+  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;
+  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;
+  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;
+  --selection:#e7eefc; --selection-border:#b4c3e0;
+  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;
+  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;
+  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;
+  color-scheme:light;
 }
