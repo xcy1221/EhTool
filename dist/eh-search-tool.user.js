@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.10
+// @version      0.5.11
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、画廊连续阅读
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -123,6 +123,11 @@ const STORE = 'eh-search-tool:v1';
 const SITE_THEME = location.hostname === 'exhentai.org' ? 'dark' : 'light';
 const UI_STORE = 'eh-search-tool:ui:v1';
 const READER_DEFAULTS = Object.freeze({ enabled: true, ahead: 5, behind: 3, concurrency: 2, imageRetries: 1, retryInterval: 3, timeout: 15000, maxWidth: 1100, scale: 100, gap: 8, autoMode: 'page', autoInterval: 5, autoSpeed: 40, autoSpeedUnit: 'pixels', autoPageSeconds: 20, autoLoop: false });
+const HOVER_THUMBNAIL_FIELDS = Object.freeze({
+  thumbnailRows: { id: 'hover-thumbnail-rows', label: '行数', defaultValue: 3, min: 1, max: 6 },
+  thumbnailColumns: { id: 'hover-thumbnail-columns', label: '列数', defaultValue: 3, min: 1, max: 6 },
+  thumbnailWidth: { id: 'hover-thumbnail-width', label: '单张最大宽度（px）', defaultValue: 60, min: 32, max: 160 },
+});
 
 function readStore(key, fallback) {
   try {
@@ -140,11 +145,16 @@ function readUI() {
   const raw = readStore(UI_STORE, {});
   const reader = raw?.reader;
   const hover = raw?.hover;
+  const thumbnails = {};
+  for (const [key, { defaultValue, min, max }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) {
+    thumbnails[key] = boundedNumber(hover?.[key], defaultValue, min, max);
+  }
   return {
     theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : SITE_THEME,
     sections: raw?.sections && typeof raw.sections === 'object' ? raw.sections : {},
     comments: { enabled: raw?.comments?.enabled !== false, collapsed: raw?.comments?.collapsed === true },
     hover: {
+      ...thumbnails,
       enabled: hover?.enabled !== false,
       delay: typeof hover?.delay === 'number' && Number.isFinite(hover.delay) && hover.delay >= 0 && hover.delay <= 10 ? hover.delay : 1,
       groups: Array.isArray(hover?.groups) ? [...new Set(hover.groups.filter(key => Object.hasOwn(NAMESPACES, key)))] : Object.keys(NAMESPACES),
@@ -318,15 +328,29 @@ function parseGalleryThumbnails(doc, galleryUrl) {
     if (!src) continue;
     thumbnails.push({ src, sprite, index: page.index });
     seen.add(page.index);
-    if (thumbnails.length === 9) break;
   }
-  return thumbnails;
+  const maxCount = HOVER_THUMBNAIL_FIELDS.thumbnailRows.max * HOVER_THUMBNAIL_FIELDS.thumbnailColumns.max;
+  return thumbnails.sort((first, second) => first.index - second.index).slice(0, maxCount);
+}
+
+function loadGallerySprite(src, sprites) {
+  if (!sprites.has(src)) {
+    const image = new Image();
+    const loaded = new Promise(resolve => {
+      image.addEventListener('load', () => resolve(image), { once: true });
+      image.addEventListener('error', () => resolve(null), { once: true });
+    });
+    sprites.set(src, loaded);
+    image.src = src;
+  }
+  return sprites.get(src);
 }
 
 function setupGalleryHover(toolRoot, displayName) {
   if (/^\/(?:g|s)\//.test(location.pathname) || document.getElementById('eh-gallery-hover')) return;
   let config = readUI().hover;
   let hovered = null, timer = null, request = null, revision = 0, current = null;
+  let thumbnailPreview = null;
   const cache = new Map();
   const host = document.createElement('aside');
   host.id = 'eh-gallery-hover'; host.hidden = true;
@@ -369,38 +393,77 @@ function setupGalleryHover(toolRoot, displayName) {
   function render(info) {
     root.getElementById('hover-title').textContent = info.title;
     renderTags(info);
-    if (!info.thumbnails.length) return;
-    const preview = document.createElement('div'); preview.id = 'hover-thumbnails';
-    const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
-    const grid = document.createElement('div'); grid.className = 'thumbnails';
-    preview.append(heading, grid);
-    content.append(preview);
-    for (const { src, sprite, index } of info.thumbnails) {
-      const image = document.createElement('img');
-      image.decoding = 'async';
-      image.alt = `第 ${index} 页缩略图`;
-      let item = image;
-      if (sprite) {
-        const { width, height, x, y } = sprite;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        canvas.setAttribute('role', 'img');
-        canvas.setAttribute('aria-label', image.alt);
-        image.addEventListener('load', () => canvas.getContext('2d')?.drawImage(image, x, y, width, height, 0, 0, width, height), { once: true });
-        item = canvas;
-      }
-      image.addEventListener('error', () => {
-        item.remove();
-        if (!grid.childElementCount) preview.remove();
-      }, { once: true });
-      grid.append(item);
-      image.src = src;
+    renderThumbnails(info.thumbnails);
+  }
+  function createThumbnail({ src, sprite, index }, preview) {
+    const label = `第 ${index} 页缩略图`;
+    const item = document.createElement(sprite ? 'canvas' : 'img');
+    function removeFailedImage() {
+      item.remove();
+      preview.element.hidden = !preview.grid.childElementCount;
     }
+    if (!sprite) {
+      item.decoding = 'async';
+      item.alt = label;
+      item.addEventListener('error', removeFailedImage, { once: true });
+      return { item, start() { item.src = src; } };
+    }
+    const { width, height, x, y } = sprite;
+    item.width = width;
+    item.height = height;
+    item.setAttribute('role', 'img');
+    item.setAttribute('aria-label', label);
+    return {
+      item,
+      async start() {
+        const image = await loadGallerySprite(src, preview.sprites);
+        if (!item.isConnected) return;
+        if (image) item.getContext('2d')?.drawImage(image, x, y, width, height, 0, 0, width, height);
+        else removeFailedImage();
+      },
+    };
+  }
+  function startThumbnails(preview) {
+    preview.timer = null;
+    if (preview.next >= preview.items.length) return;
+    preview.items[preview.next++].start();
+    preview.timer = setTimeout(() => startThumbnails(preview), 80);
+  }
+  function renderThumbnails(thumbnails) {
+    if (!thumbnails.length) return;
+    if (!thumbnailPreview) {
+      const element = document.createElement('div'); element.id = 'hover-thumbnails';
+      const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
+      const grid = document.createElement('div'); grid.className = 'thumbnails';
+      element.append(heading, grid);
+      content.append(element);
+      thumbnailPreview = { element, grid, items: [], sprites: new Map(), next: 0, timer: null };
+    }
+    const preview = thumbnailPreview;
+    const { thumbnailRows, thumbnailColumns, thumbnailWidth } = config;
+    preview.grid.style.setProperty('--thumbnail-columns', thumbnailColumns);
+    preview.grid.style.setProperty('--thumbnail-width', `${thumbnailWidth}px`);
+    const count = Math.min(thumbnails.length, thumbnailRows * thumbnailColumns);
+    while (preview.items.length > count) preview.items.pop().item.remove();
+    preview.next = Math.min(preview.next, count);
+    for (let index = preview.items.length; index < count; index++) {
+      const entry = createThumbnail(thumbnails[index], preview);
+      preview.items.push(entry);
+      preview.grid.append(entry.item);
+    }
+    preview.element.hidden = !preview.grid.childElementCount;
+    if (preview.timer === null) startThumbnails(preview);
+  }
+  function hide() {
+    host.hidden = true;
+    if (!thumbnailPreview) return;
+    clearTimeout(thumbnailPreview.timer);
+    thumbnailPreview.element.remove();
+    thumbnailPreview = null;
   }
   function cancel() {
     clearTimeout(timer); timer = null; revision++;
-    if (request) { clearTimeout(request.timeout); request.controller.abort(); request = null; host.hidden = true; }
+    if (request) { clearTimeout(request.timeout); request.controller.abort(); request = null; hide(); }
   }
   function galleryAt(target) {
     if (!target?.closest || host.contains(target) || toolRoot.host.contains(target)) return null;
@@ -420,7 +483,6 @@ function setupGalleryHover(toolRoot, displayName) {
   async function show(gallery, ticket) {
     if (ticket !== revision || !gallery.element.isConnected) return;
     place(); host.hidden = false; current = null;
-    root.getElementById('hover-thumbnails')?.remove();
     content.scrollTop = 0;
     root.getElementById('hover-title').textContent = gallery.title;
     if (cache.has(gallery.url)) {
@@ -457,7 +519,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (next?.element === hovered?.element && next?.url === hovered?.url) return;
     cancel(); hovered = next;
     if (!next) return;
-    host.hidden = true;
+    hide();
     const ticket = revision;
     timer = setTimeout(() => show(next, ticket), config.delay * 1000);
   }
@@ -467,24 +529,27 @@ function setupGalleryHover(toolRoot, displayName) {
     if (next?.element === hovered.element && next.url === hovered.url) return;
     cancel(); hovered = null;
   }
-  root.getElementById('hover-close').addEventListener('click', () => { cancel(); host.hidden = true; });
+  root.getElementById('hover-close').addEventListener('click', () => { cancel(); hide(); });
   document.addEventListener('mouseover', enter);
   document.addEventListener('mouseout', leave);
   window.addEventListener('resize', place);
   const listObserver = new MutationObserver(() => {
-    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; host.hidden = true; }
+    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; hide(); }
   });
   listObserver.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('pagehide', event => {
-    cancel(); hovered = null; host.hidden = true;
+    cancel(); hovered = null; hide();
     if (event.persisted) return;
     document.removeEventListener('mouseover', enter); document.removeEventListener('mouseout', leave);
     window.removeEventListener('resize', place); themeObserver.disconnect(); listObserver.disconnect();
   });
   return { refresh() {
     config = readUI().hover;
-    if (!config.enabled) { cancel(); hovered = null; host.hidden = true; }
-    else if (current && !host.hidden) renderTags(current);
+    if (!config.enabled) { cancel(); hovered = null; hide(); }
+    else if (current && !host.hidden) {
+      renderTags(current);
+      renderThumbnails(current.thumbnails);
+    }
     else if (hovered) { const next = hovered; cancel(); timer = setTimeout(() => show(next, revision), config.delay * 1000); }
   } };
 }
@@ -1114,7 +1179,7 @@ function setupGalleryComments() {
 const STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; left:12px; top:72px; width:540px; max-width:calc(100vw - 24px); z-index:2147482000; display:block; color:var(--text); font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; pointer-events:none; }\n* { box-sizing:border-box; }\n[hidden] { display:none !important; }\nsection { display:flex; flex-direction:column; max-height:calc(100vh - 88px); max-height:calc(100dvh - 88px); background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 8px 32px var(--shadow); overflow:hidden; pointer-events:auto; }\nheader { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:14px 16px; background:var(--subtle); border-bottom:1px solid var(--border); flex-shrink:0; }\nh2 { font-size:19px; margin:0; font-weight:650; }\nh3 { font-size:13px; margin:0; } h3 span { color:var(--muted); margin-left:5px; }\n#body { padding:14px 16px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; min-height:0; }\nbutton, input, select, textarea { font:inherit; }\nbutton, .file-button { color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:7px 9px; cursor:pointer; line-height:1.4; }\nbutton:hover, .file-button:hover { background:var(--hover); border-color:var(--accent-hover); }\nbutton:disabled { opacity:.5; cursor:default; }\nbutton:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .file-button:focus-within { outline:2px solid var(--accent); outline-offset:2px; }\ninput:not([type=checkbox]):not([type=file]), select, textarea { width:100%; min-width:0; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:7px 9px; min-height:34px; }\ninput[type=checkbox] { accent-color:var(--accent); }\nlabel { display:block; min-width:0; font-size:11px; color:var(--muted); } label input, label select { margin-top:4px; }\n.block-title { margin-bottom:9px; } .native-filters { display:flex; align-items:end; gap:10px; margin-bottom:18px; }\nfieldset { border:0; padding:0; margin:0; min-width:0; flex:1; } legend { padding:0; font-size:11px; color:var(--muted); }\n.native-filters > label { width:84px; flex-shrink:0; } .range { display:flex; align-items:center; gap:5px; } .range label { flex:1; font-size:0; } .range input { font-size:12px; } .range span { color:var(--muted); padding-top:4px; }\n.toolbar { display:flex; gap:8px; align-items:end; } .grow { flex:1; min-width:0; } .toolbar > label:not(.grow) { width:100px; }\n.tabs { display:flex; gap:6px; margin:0 0 10px; } .tabs button { flex:1; font-size:12px; padding:7px; }\n.tabs button[aria-pressed=true] { color:var(--accent); background:var(--hover); border-color:var(--accent-hover); font-weight:600; }\n.exact { display:flex; align-items:center; gap:6px; margin-top:10px; } .exact input { margin:0; }\n.list-meta, .query-head { display:flex; align-items:center; justify-content:space-between; gap:8px; color:var(--muted); font-size:10px; margin:10px 0 6px; }\n.tag-purpose { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-top:10px; font-size:11px; color:var(--muted); }\n.tag-purpose button { font-size:11px; padding:5px 9px; }\n[data-add-mode=include] { color:var(--include); border-color:var(--include-border); }\n[data-add-mode=exclude] { color:var(--exclude); border-color:var(--exclude-border); }\n[data-add-mode=or] { color:var(--or); border-color:var(--or-border); }\n[data-add-mode=include][aria-pressed=true] { background:var(--include-solid); color:var(--on-accent); border-color:var(--include-solid); }\n[data-add-mode=exclude][aria-pressed=true] { background:var(--exclude-solid); color:var(--on-accent); border-color:var(--exclude-solid); }\n[data-add-mode=or][aria-pressed=true] { background:var(--or); color:var(--on-accent); border-color:var(--or); }\n#results { display:flex; flex-wrap:wrap; align-content:flex-start; gap:6px; max-height:190px; overflow-y:auto; scrollbar-width:thin; padding:2px; }\n.tag-row { border:1px solid var(--border); border-radius:6px; min-width:0; max-width:100%; padding:5px 10px; background:var(--surface); font-size:12px; overflow-wrap:anywhere; }\n.tag-row.include { border-color:var(--include-border); color:var(--include); background:var(--include-bg); }\n.tag-row.exclude { border-color:var(--exclude-border); color:var(--exclude); background:var(--exclude-bg); }\n.tag-row.or { border-color:var(--or-border); color:var(--or); background:var(--or-bg); }\n.more { text-align:center; } .more button { margin-top:6px; padding:3px 10px; font-size:11px; }\n.selection-title { display:flex; align-items:center; justify-content:space-between; margin-top:15px; border-top:1px solid var(--border); padding-top:12px; }\n.selection-title button { padding:3px 7px; font-size:10px; }\n#selected { margin-top:8px; } .selected-group { border-left:3px solid var(--include-border); background:var(--include-bg); border-radius:4px; padding:8px; margin-top:6px; }\n.selected-group > strong { color:var(--include); font-size:12px; } .selected-group .hint { margin:2px 0 5px; font-size:10px; }\n.selected-group.exclude { border-color:var(--exclude-border); background:var(--exclude-bg); } .selected-group.exclude > strong { color:var(--exclude); }\n.selected-group.or { border-color:var(--or-border); background:var(--or-bg); } .selected-group.or > strong { color:var(--or); }\n.chip { display:flex; align-items:center; gap:4px; margin-top:4px; min-width:0; background:var(--surface); border-radius:4px; padding:4px 5px; }\n.selected-name { flex:1; min-width:0; overflow-wrap:anywhere; font-size:12px; }\n.chip button { padding:3px 5px; font-size:10px; border-color:transparent; background:transparent; flex-shrink:0; }\n.chip .to-include { color:var(--include); } .chip .to-exclude { color:var(--exclude); } .chip .to-or { color:var(--or); }\n.keywords { margin-top:12px; }\n#query { font:11px/1.6 ui-monospace,Consolas,monospace; background:var(--subtle); resize:vertical; min-height:54px; }\n.small-actions { display:flex; gap:7px; margin-top:8px; } .small-actions button { font-size:11px; padding:5px 7px; }\nfooter { padding:11px 16px; border-top:1px solid var(--border); background:var(--subtle); flex-shrink:0; }\n.search-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }\n.search-actions button { width:100%; }\nbutton.primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); font-weight:600; } button.primary:hover { background:var(--accent-hover); }\n.hint { font-size:10px; color:var(--muted); margin:4px 0; }\n.empty { color:var(--muted); font-size:11px; margin:8px 0; }\ndetails { margin-top:12px; border-top:1px solid var(--border); padding-top:8px; }\nsummary { cursor:pointer; color:var(--muted); font-size:11px; padding:3px 0; }\n.manual { display:flex; align-items:end; flex-wrap:wrap; gap:7px; margin-top:9px; } .manual .grow { flex-basis:100%; }\n.preset-row { display:flex; align-items:end; gap:7px; margin-top:9px; } .preset-row button { font-size:11px; }\n.preset { display:inline-flex; margin:7px 5px 0 0; } .preset button { padding:5px 7px; font-size:11px; }\n.dictionary { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; } .dictionary > div { width:100%; }\n.dictionary strong { font-size:11px; } .dictionary button, .file-button { font-size:11px; }\n.file-button { position:relative; overflow:hidden; } .file-button input { position:absolute; opacity:0; inset:0; width:100%; cursor:pointer; }\na { color:var(--include); font-size:10px; }\n#status { margin:5px 0 0; font-size:11px; color:var(--include); overflow-wrap:anywhere; }\n.error, #status.error { color:var(--exclude); }\n#launcher { pointer-events:auto; padding:10px 12px; background:var(--accent); color:var(--on-accent); border-color:var(--accent); box-shadow:0 4px 16px var(--shadow); }\n@media(max-width:600px) { :host { top:12px; } section { max-height:calc(100vh - 24px); max-height:calc(100dvh - 24px); } }\n\n.header-actions { display:flex; gap:6px; flex-shrink:0; }\n.block { margin:0 0 12px; border:1px solid var(--border); border-radius:7px; padding:0; }\n.block > summary { padding:9px 10px; color:var(--text); font-size:12px; font-weight:600; background:var(--subtle); border-radius:6px; }\n.block > summary span { color:var(--muted); font-size:11px; font-weight:400; margin-left:8px; }\n.block-content { padding:10px; }\n.block-content > details:first-child { margin-top:0; }\n.native-filters { margin-bottom:0; }\n.selection-title { margin-top:0; border:0; padding-top:0; }\n.reading-options { display:flex; gap:10px; margin-top:10px; }\n.reading-options label { flex:1; }\n@media(max-width:420px) { header { padding:10px; gap:6px; } header .hint { max-width:140px; } #body { padding:10px; } footer { padding:10px; } }\n\n#hover-groups { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); margin-top:10px; }\n#hover-groups legend { margin-bottom:4px; }\n#hover-delay { max-width:120px; }\n";
 const READER_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; inset:0; z-index:2147481000; display:flex; flex-direction:column; background:var(--subtle); color:var(--text); font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left; }\n:host(.inactive) { inset:auto auto 12px 12px; background:transparent; }\n* { box-sizing:border-box; } [hidden] { display:none !important; }\nheader { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px; background:var(--surface); border-bottom:1px solid var(--border); flex-shrink:0; }\n#reader-progress { flex:1; color:var(--muted); white-space:nowrap; }\nbutton, summary, input, select { font:inherit; }\nbutton, summary { border:1px solid var(--border); border-radius:5px; background:var(--surface); color:var(--text); padding:5px 9px; cursor:pointer; }\nbutton:hover, summary:hover { background:var(--hover); }\nbutton:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }\n#reader-auto-toggle[aria-pressed=\"true\"] { background:var(--hover); border-color:var(--accent); }\na { color:var(--text); }\ndetails > summary { list-style:none; } details { position:relative; }\n.reader-settings { position:absolute; top:38px; right:0; width:270px; max-height:calc(100dvh - 64px); overflow-y:auto; max-width:calc(100vw - 24px); padding:12px; background:var(--surface); border:1px solid var(--border); border-radius:7px; box-shadow:0 4px 20px var(--shadow); z-index:2; }\n.reader-settings label { display:flex; justify-content:space-between; align-items:center; margin:6px 0; gap:8px; }\n.reader-settings input, .reader-settings select { width:96px; min-width:0; background:var(--subtle); color:var(--text); border:1px solid var(--border); padding:5px; border-radius:4px; }\n.reader-settings input[type=\"checkbox\"] { width:auto; }\n.reader-settings h3 { font-size:13px; margin:12px 0 6px; } .reader-settings h3:first-child { margin-top:0; }\n#reader-status { color:var(--muted); margin:5px 0 0; font-size:12px; }\n#reader-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; overflow-anchor:none; }\n#reader-pages { display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; padding:8px 0; min-height:100%; overflow-anchor:none; }\nfigure { position:relative; flex-shrink:0; max-width:100%; margin:0; background:var(--surface); overflow:hidden; overflow-anchor:none; }\nfigure > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }\nfigcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; color:var(--muted); background:var(--surface); font-size:11px; opacity:.8; z-index:1; pointer-events:none; }\n.placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:20px; color:var(--muted); text-align:center; }\n@media(max-width:480px) { header { padding:6px; gap:5px; } header strong { display:none; } button,summary { padding:5px 7px; font-size:12px; } .reader-settings { position:fixed; top:48px; right:8px; } }\n\n.reader-hint { color:var(--muted); font-size:12px; margin:8px 0; }\n";
 const COMMENTS_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { display:block; margin:12px auto; max-width:100%; font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; }\ndiv { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; background:var(--subtle); color:var(--text); border:1px solid var(--border); border-radius:7px; }\nbutton { font:inherit; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:6px; padding:6px 10px; cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--accent-hover); }\nbutton:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }\n";
-const HOVER_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; right:12px; top:72px; width:320px; max-width:calc(100vw - 24px); z-index:2147482001; color:var(--text); font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection { background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 8px 32px var(--shadow); overflow:hidden; }\nheader { display:flex; align-items:start; gap:8px; padding:12px; background:var(--subtle); border-bottom:1px solid var(--border); }\nh2 { flex:1; min-width:0; margin:0; font-size:14px; overflow-wrap:anywhere; }\nbutton { flex-shrink:0; font:inherit; color:var(--text); border:1px solid var(--border); border-radius:5px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); }\nbutton:focus-visible { outline:2px solid var(--accent); }\n#hover-content { padding:12px; overflow-y:auto; max-height:calc(100vh - 190px); max-height:calc(100dvh - 190px); scrollbar-width:thin; }\n.tag-group + .tag-group { margin-top:12px; }\nh3 { margin:0 0 5px; color:var(--muted); font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:5px; }\n.tag { padding:3px 7px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); overflow-wrap:anywhere; max-width:100%; }\n#hover-thumbnails { margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }\n.thumbnails { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); max-width:192px; gap:6px; }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n@media(max-width:900px) { :host { top:auto; bottom:12px; } #hover-content { max-height:35vh; max-height:35dvh; } }\n";
+const HOVER_STYLE = ":host {\n  --text:#29372f; --muted:#637164; --surface:#fff; --subtle:#f2f6f1; --border:#ced9cc; --hover:#eaf3e6;\n  --accent:#426c49; --accent-hover:#355a3c; --on-accent:#fff; --shadow:#17291b33;\n  --include:#2d6b31; --include-bg:#eaf5e5; --include-border:#84b87c; --include-solid:#3d773f;\n  --exclude:#a04a3e; --exclude-bg:#fceeea; --exclude-border:#d49c91; --exclude-solid:#b45a4e;\n  --or:#4c6693; --or-bg:#f1f5fc; --or-border:#8aa5d1; --or-solid:#4c6693;\n  color-scheme:light;\n}\n:host([data-theme=dark]) {\n  --text:#e2e7df; --muted:#acb7a7; --surface:#292c28; --subtle:#22251f; --border:#505747; --hover:#394331;\n  --accent:#526d3d; --accent-hover:#627e4b; --on-accent:#fff; --shadow:#0007;\n  --include:#b3d9a9; --include-bg:#30412b; --include-border:#66835a; --include-solid:#45663d;\n  --exclude:#f0b0a5; --exclude-bg:#472e2a; --exclude-border:#99665c; --exclude-solid:#8a453a;\n  --or:#b4c8ee; --or-bg:#2c3546; --or-border:#687fab; --or-solid:#425c86;\n  color-scheme:dark;\n}\n\n:host { position:fixed; right:12px; top:72px; width:320px; max-width:calc(100vw - 24px); z-index:2147482001; color:var(--text); font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection { background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:0 8px 32px var(--shadow); overflow:hidden; }\nheader { display:flex; align-items:start; gap:8px; padding:12px; background:var(--subtle); border-bottom:1px solid var(--border); }\nh2 { flex:1; min-width:0; margin:0; font-size:14px; overflow-wrap:anywhere; }\nbutton { flex-shrink:0; font:inherit; color:var(--text); border:1px solid var(--border); border-radius:5px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); }\nbutton:focus-visible { outline:2px solid var(--accent); }\n#hover-content { padding:12px; overflow-y:auto; max-height:calc(100vh - 190px); max-height:calc(100dvh - 190px); scrollbar-width:thin; }\n.tag-group + .tag-group { margin-top:12px; }\nh3 { margin:0 0 5px; color:var(--muted); font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:5px; }\n.tag { padding:3px 7px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); overflow-wrap:anywhere; max-width:100%; }\n#hover-thumbnails { margin-top:12px; padding-top:10px; border-top:1px solid var(--border); }\n.thumbnails { display:grid; grid-template-columns:repeat(var(--thumbnail-columns), minmax(0, 1fr)); gap:6px; max-width:calc(var(--thumbnail-columns) * (var(--thumbnail-width) + 6px) - 6px); }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n@media(max-width:900px) { :host { top:auto; bottom:12px; } #hover-content { max-height:35vh; max-height:35dvh; } }\n";
 const DICTIONARY = 'eh-search-tool:dictionary:v1';
 const DICTIONARY_URL = 'https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json';
 const galleryLinks = setupGalleryLinks();
@@ -1169,7 +1234,16 @@ function mount(input) {
         <div id="presets"></div>
       </div></details>
       <details class="block" data-section="settings"><summary>设置</summary><div class="block-content"><details data-section="site"><summary>站点行为</summary><label class="exact"><input id="gallery-new-tab" type="checkbox" checked> 点击画廊时在新标签页打开</label><label class="exact"><input id="gallery-focus" type="checkbox" checked> 打开画廊后切换到新标签页</label><p id="gallery-focus-hint" class="hint"></p></details>
-      <details data-section="hover"><summary>悬停标签</summary><label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label><label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label><fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset><p class="hint">默认等待 1 秒，支持 0–10 秒；移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p></details>
+      <details data-section="hover"><summary>悬停标签</summary>
+        <label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label>
+        <label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label>
+        <fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset>
+        <fieldset id="hover-thumbnail-settings"><legend>缩略图布局</legend><div class="toolbar">
+          ${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => `
+            <label class="grow">${label}<input id="${id}" type="number" min="${min}" max="${max}" step="1"></label>`).join('')}
+        </div></fieldset>
+        <p class="hint">默认等待 1 秒，支持 0–10 秒。移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p>
+      </details>
       <details data-section="comments"><summary>评论区设置</summary><label class="exact"><input id="comments-enabled" type="checkbox"> 画廊详情页显示评论区收起按钮</label><label class="exact"><input id="comments-collapsed" type="checkbox"> 打开画廊时默认收起评论区</label><p class="hint">详情页可随时展开或收起；设置在下次打开画廊时生效。</p></details>
       <details data-section="dictionary"><summary>词库与高级设置</summary>
         <label class="exact"><input id="exact" type="checkbox" checked> 新添加的标签使用完整名称匹配</label>
@@ -1446,6 +1520,8 @@ function mount(input) {
     $('hover-enabled').checked = settings.enabled;
     $('hover-delay').value = settings.delay; $('hover-delay').disabled = !settings.enabled;
     $('hover-groups').disabled = !settings.enabled;
+    $('hover-thumbnail-settings').disabled = !settings.enabled;
+    for (const [key, { id }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) $(id).value = settings[key];
     root.querySelectorAll('[data-hover-group]').forEach(control => { control.checked = settings.groups.includes(control.value); });
   }
   function saveHover(patch) {
@@ -1461,6 +1537,18 @@ function mount(input) {
     saveHover({ delay });
   });
   $('hover-groups').addEventListener('change', () => saveHover({ groups: [...root.querySelectorAll('[data-hover-group]:checked')].map(control => control.value) }));
+  for (const [key, { id, label, min, max }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) {
+    const control = $(id);
+    control.addEventListener('change', () => {
+      const value = boundedNumber(control.valueAsNumber, null, min, max);
+      if (value === null) {
+        renderHoverSettings();
+        status(`${label}请填写 ${min}–${max} 之间的整数。`, true);
+        return;
+      }
+      saveHover({ [key]: value });
+    });
+  }
   const commentsPrefs = readUI().comments;
   $('comments-enabled').checked = commentsPrefs.enabled;
   $('comments-collapsed').checked = commentsPrefs.collapsed;

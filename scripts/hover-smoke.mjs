@@ -12,28 +12,57 @@ const detail = `<h1 id="gn">示例画廊：标签预览</h1><div id="taglist"><d
     <div class="gdtm"><div style="width:60px;height:90px;background:transparent url('/mock-thumbnails/sprite.svg') -60px 0 no-repeat"><a href="/s/abc/123-2"><img src="/mock-thumbnails/placeholder.gif" alt="2"></a></div></div>
     ${Array.from({ length: 7 }, (_, index) => {
       const page = index + 3;
+      if (page === 4) return `<a href="/s/abc/123-4"><div style="width:60px;height:90px;background:transparent url('/mock-thumbnails/sprite.svg') 0px 0px no-repeat"></div></a>`;
       return `<a href="/s/abc/123-${page}"><img src="/mock-thumbnails/page-${page}.svg" width="60" height="90" alt="${page}"></a>`;
     }).join('')}
     <a href="/s/abc/123-10"><div style="width:60px;height:90px;background:transparent url('/mock-thumbnails/page-10.svg') 0px 0px no-repeat"></div></a>
   </div>`;
 const thumbnail = '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="90"><rect width="60" height="90" fill="blue"/></svg>';
 const sprite = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="90"><rect width="60" height="90" fill="red"/><rect x="60" width="60" height="90" fill="#00ff00"/></svg>';
+
+async function waitForThumbnails(page, count) {
+  await page.waitForFunction(expected => {
+    const root = document.getElementById('eh-gallery-hover').shadowRoot;
+    const grid = root.querySelector('#hover-thumbnails .thumbnails');
+    if (grid?.children.length !== expected) return false;
+    return [...grid.children].every(item => item instanceof HTMLCanvasElement
+      ? item.getContext('2d').getImageData(0, 0, 1, 1).data[3] > 0
+      : item.naturalWidth > 0);
+  }, count, { polling: 50 });
+}
+
+function thumbnailLayout(thumbnails) {
+  return thumbnails.evaluate(grid => {
+    const style = getComputedStyle(grid);
+    return {
+      columns: style.gridTemplateColumns.split(/\s+/).length,
+      rows: style.gridTemplateRows.split(/\s+/).length,
+      width: Math.round(grid.firstElementChild.getBoundingClientRect().width)
+    };
+  });
+}
+
 const errors = [];
 try {
   await mkdir('test-results', { recursive: true });
   for (const site of ['e-hentai.org', 'exhentai.org']) {
     const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
     const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
-    let requests = 0;
+    let requests = 0, spriteRequests = 0;
     let failNinthThumbnail = false, failedThumbnailRequests = 0;
     const thumbnailRequests = new Set();
     await context.route('**/*', route => {
       const url = new URL(route.request().url());
       if (url.origin !== `https://${site}`) return route.abort();
-      if (url.pathname.startsWith('/g/')) { requests++; return route.fulfill({ contentType: 'text/html; charset=utf-8', body: detail }); }
+      if (url.pathname.startsWith('/g/')) {
+        requests++;
+        const body = failNinthThumbnail ? detail.replace('/page-9.svg', '/page-9.svg?fail=1') : detail;
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body });
+      }
       if (url.pathname.startsWith('/mock-thumbnails/')) {
         thumbnailRequests.add(url.pathname);
-        if (failNinthThumbnail && url.pathname.endsWith('/page-9.svg')) {
+        if (url.pathname.endsWith('/sprite.svg')) spriteRequests++;
+        if (url.pathname.endsWith('/page-9.svg') && url.searchParams.has('fail')) {
           failedThumbnailRequests++;
           return route.fulfill({ status: 404, body: '' });
         }
@@ -50,19 +79,22 @@ try {
     await preview.locator('[title="language:chinese"]').waitFor();
     assert.equal(requests, 1); assert.equal(await preview.locator('[title="language:chinese"]').textContent(), '中文');
     const thumbnails = preview.locator('#hover-thumbnails .thumbnails');
-    await page.waitForFunction(() => {
-      const root = document.getElementById('eh-gallery-hover').shadowRoot;
-      const thumbnails = root.querySelector('#hover-thumbnails .thumbnails');
-      const canvas = thumbnails?.querySelector('canvas');
-      return thumbnails?.children.length === 9 && canvas?.getContext('2d').getImageData(0, 0, 1, 1).data[3] > 0;
+    await waitForThumbnails(page, 9);
+    assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 3, rows: 3, width: 60 });
+    const firstStarts = await page.evaluate(() => {
+      return performance.getEntriesByType('resource')
+        .filter(entry => new URL(entry.name).pathname.startsWith('/mock-thumbnails/'))
+        .slice(0, 3)
+        .map(entry => ({ path: new URL(entry.name).pathname, time: entry.startTime }));
     });
-    await thumbnails.locator('img').evaluateAll(images => Promise.all(images.map(image => image.decode())));
-    assert.deepEqual(await thumbnails.evaluate(grid => {
-      const style = getComputedStyle(grid);
-      return [style.gridTemplateColumns.split(/\s+/).length, style.gridTemplateRows.split(/\s+/).length];
-    }), [3, 3]);
-    assert.deepEqual(await thumbnails.locator('canvas').evaluate(canvas =>
-      Array.from(canvas.getContext('2d').getImageData(0, 0, 1, 1).data)), [0, 255, 0, 255]);
+    assert.deepEqual(firstStarts.map(entry => entry.path), [
+      '/mock-thumbnails/page-1.svg', '/mock-thumbnails/sprite.svg', '/mock-thumbnails/page-3.svg'
+    ]);
+    const intervals = firstStarts.slice(1).map((entry, index) => entry.time - firstStarts[index].time);
+    assert.ok(intervals.every(interval => interval >= 45 && interval <= 320), 'Expected staggered requests, got ' + intervals.join(', ') + ' ms');
+    assert.deepEqual(await thumbnails.locator('canvas').evaluateAll(canvases => canvases.map(canvas =>
+      Array.from(canvas.getContext('2d').getImageData(0, 0, 1, 1).data))), [[0, 255, 0, 255], [255, 0, 0, 255]]);
+    assert.equal(spriteRequests, 1, 'Pages sharing a sprite should reuse its loaded image');
     assert.ok(await preview.locator('[title="other:comic"]').evaluate(tag =>
       tag.compareDocumentPosition(tag.getRootNode().getElementById('hover-thumbnails')) & Node.DOCUMENT_POSITION_FOLLOWING));
     assert.ok(!thumbnailRequests.has('/mock-thumbnails/page-10.svg'), 'Only the first nine thumbnails should be requested');
@@ -72,20 +104,34 @@ try {
     await tool.locator('[data-section=settings] > summary').click(); await tool.locator('[data-section=hover] > summary').click();
     await tool.locator('[data-hover-group=artist]').uncheck(); await tool.locator('[data-hover-group=parody]').uncheck();
     assert.equal(await preview.locator('[title="artist:sample artist"]').count(), 0);
+    const rows = tool.locator('#hover-thumbnail-rows'), columns = tool.locator('#hover-thumbnail-columns');
+    const width = tool.locator('#hover-thumbnail-width');
+    assert.equal(await rows.inputValue(), '3');
+    assert.equal(await columns.inputValue(), '3');
+    assert.equal(await width.inputValue(), '60');
+    await rows.fill('2'); await rows.press('Tab');
+    assert.equal(await thumbnails.locator(':scope > *').count(), 6);
+    await columns.fill('5'); await columns.press('Tab');
+    await width.fill('48'); await width.press('Tab');
+    await waitForThumbnails(page, 10);
+    assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 5, rows: 2, width: 48 });
+    assert.ok(thumbnailRequests.has('/mock-thumbnails/page-10.svg'), 'Larger grids should request additional thumbnails');
+    assert.equal(requests, 1, 'Changing thumbnail settings should reuse the open gallery details');
     await tool.locator('#hover-delay').fill('0.2'); await tool.locator('#hover-delay').press('Tab');
     await tool.locator('#toggle').click(); await page.locator('#cover').hover();
     await preview.locator('[title="other:full color"]').waitFor(); assert.equal(requests, 1, 'Same gallery should be cached');
+    await waitForThumbnails(page, 10);
     await page.screenshot({ path: `test-results/hover-${site}.png` });
     failNinthThumbnail = true;
     await load(); assert.equal(await tool.locator('#hover-delay').inputValue(), '0.2');
     assert.equal(await tool.locator('[data-hover-group=artist]').isChecked(), false);
+    assert.equal(await rows.inputValue(), '2');
+    assert.equal(await columns.inputValue(), '5');
+    assert.equal(await width.inputValue(), '48');
     await page.locator('#cover').hover(); await preview.locator('.tag').first().waitFor();
-    await page.waitForFunction(() => {
-      const root = document.getElementById('eh-gallery-hover').shadowRoot;
-      return root.querySelector('#hover-thumbnails .thumbnails')?.children.length === 8;
-    });
+    await waitForThumbnails(page, 9);
+    assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 5, rows: 2, width: 48 });
     assert.ok(failedThumbnailRequests > 0, 'The failed thumbnail should be requested and removed');
-    assert.ok(!thumbnailRequests.has('/mock-thumbnails/page-10.svg'), 'Failure should not request a tenth thumbnail');
     await page.setViewportSize({ width: 390, height: 844 });
     const mobile = await preview.boundingBox();
     assert.ok(mobile.x >= 0 && mobile.x + mobile.width <= 390 && mobile.y >= 0 && mobile.y + mobile.height <= 844);
@@ -99,5 +145,5 @@ try {
     await context.close();
   }
   assert.deepEqual(errors, []);
-  console.log('Hover browser passed: EH/EX delay, cancellation, filtering, 3×3 thumbnails, cache, persistence and mobile layout.');
+  console.log('Hover browser passed: EH/EX delay, cancellation, filtering, configurable staggered thumbnails, cache, persistence and mobile layout.');
 } finally { await browser.close(); }

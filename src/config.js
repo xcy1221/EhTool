@@ -2,6 +2,11 @@ const STORE = 'eh-search-tool:v1';
 const SITE_THEME = location.hostname === 'exhentai.org' ? 'dark' : 'light';
 const UI_STORE = 'eh-search-tool:ui:v1';
 const READER_DEFAULTS = Object.freeze({ enabled: true, ahead: 5, behind: 3, concurrency: 2, imageRetries: 1, retryInterval: 3, timeout: 15000, maxWidth: 1100, scale: 100, gap: 8, autoMode: 'page', autoInterval: 5, autoSpeed: 40, autoSpeedUnit: 'pixels', autoPageSeconds: 20, autoLoop: false });
+const HOVER_THUMBNAIL_FIELDS = Object.freeze({
+  thumbnailRows: { id: 'hover-thumbnail-rows', label: '行数', defaultValue: 3, min: 1, max: 6 },
+  thumbnailColumns: { id: 'hover-thumbnail-columns', label: '列数', defaultValue: 3, min: 1, max: 6 },
+  thumbnailWidth: { id: 'hover-thumbnail-width', label: '单张最大宽度（px）', defaultValue: 60, min: 32, max: 160 },
+});
 
 function readStore(key, fallback) {
   try {
@@ -19,11 +24,16 @@ function readUI() {
   const raw = readStore(UI_STORE, {});
   const reader = raw?.reader;
   const hover = raw?.hover;
+  const thumbnails = {};
+  for (const [key, { defaultValue, min, max }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) {
+    thumbnails[key] = boundedNumber(hover?.[key], defaultValue, min, max);
+  }
   return {
     theme: ['light', 'dark'].includes(raw?.theme) ? raw.theme : SITE_THEME,
     sections: raw?.sections && typeof raw.sections === 'object' ? raw.sections : {},
     comments: { enabled: raw?.comments?.enabled !== false, collapsed: raw?.comments?.collapsed === true },
     hover: {
+      ...thumbnails,
       enabled: hover?.enabled !== false,
       delay: typeof hover?.delay === 'number' && Number.isFinite(hover.delay) && hover.delay >= 0 && hover.delay <= 10 ? hover.delay : 1,
       groups: Array.isArray(hover?.groups) ? [...new Set(hover.groups.filter(key => Object.hasOwn(NAMESPACES, key)))] : Object.keys(NAMESPACES),

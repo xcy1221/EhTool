@@ -13,7 +13,7 @@ const thumbnailDetails = details + `<div id="gdt">
     <a href="/s/abc/123-2"><img src="/thumbs/placeholder.gif"></a>
   </div></div>
   <a href="/s/abc/123-3"><img data-src="thumbs/3.jpg" src="/thumbs/placeholder.gif"></a>
-  ${[4, 5, 6, 7, 8, 9, 10].map(index => `<a href="/s/abc/123-${index}"><img src="/thumbs/${index}.jpg"></a>`).join('\n')}
+  ${[5, 4, 6, 7, 8, 9, 10].map(index => `<a href="/s/abc/123-${index}"><img src="/thumbs/${index}.jpg"></a>`).join('\n')}
 </div>`;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function open(site = 'e-hentai.org', settings = {}, path = '/', html = '<table class="itg"><tr id="first"><td id="thumb">Cover</td><td><a href="/g/123/abcdef/"><span class="glink">First</span></a><span id="inside">Rating</span></td></tr></table><div class="gl1t" id="second"><a href="/g/456/123abc/">Second</a></div>') {
@@ -54,7 +54,7 @@ for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': waits one se
   } finally { a.dom.window.close(); }
 });
 
-test('homepage thumbnails follow the tags, keep gallery order and reuse the details response', async () => {
+test('homepage thumbnails start in page order and stop when the preview switches or closes', async () => {
   const a = open('e-hentai.org', { hover: { delay: 0 } });
   try {
     a.over('first'); await a.tick(0);
@@ -65,14 +65,67 @@ test('homepage thumbnails follow the tags, keep gallery order and reuse the deta
     assert.equal(images.length, 9);
     assert.equal(first.src, 'https://e-hentai.org/thumbs/1.jpg');
     assert.equal(second.tagName, 'CANVAS'); assert.equal(second.width, 60); assert.equal(second.height, 90);
+    a.out('first', a.host);
+    await a.tick(80);
+    await a.tick(79);
+    assert.equal(third.hasAttribute('src'), false);
+    await a.tick(1);
     assert.equal(third.src, 'https://e-hentai.org/g/123/abcdef/thumbs/3.jpg');
+    await a.tick(80);
+    assert.equal(images[3].src, 'https://e-hentai.org/thumbs/4.jpg');
+    assert.equal(images[4].hasAttribute('src'), false);
+    for (let index = 4; index <= 8; index++) await a.tick(80);
     assert.equal(images[8].src, 'https://e-hentai.org/thumbs/9.jpg');
-    a.out('first'); a.over('first'); await a.tick(0);
+    a.over('first'); await a.tick(0);
     assert.equal(a.calls.length, 1);
     assert.equal(a.root.querySelectorAll('#hover-thumbnails .thumbnails > *').length, 9);
+    const queuedOnSwitch = a.root.querySelector('.thumbnails').children[2];
     a.out('first'); a.over('second'); await a.tick(0);
     assert.ok(a.root.querySelector('.tag'));
     assert.equal(a.root.getElementById('hover-thumbnails'), null);
+    a.out('second'); a.over('first'); await a.tick(0);
+    const queuedOnClose = a.root.querySelector('.thumbnails').children[2];
+    a.root.getElementById('hover-close').click();
+    await a.tick(80); await a.tick(80);
+    assert.equal(queuedOnSwitch.hasAttribute('src'), false);
+    assert.equal(queuedOnClose.hasAttribute('src'), false);
+  } finally { a.dom.window.close(); }
+});
+
+test('thumbnail dimensions validate, persist and resize the open preview using cached details', async () => {
+  const a = open('e-hentai.org', { hover: { delay: 0, thumbnailRows: 0, thumbnailColumns: 8, thumbnailWidth: 60.5 } });
+  try {
+    const rows = a.tool.getElementById('hover-thumbnail-rows');
+    const columns = a.tool.getElementById('hover-thumbnail-columns');
+    const width = a.tool.getElementById('hover-thumbnail-width');
+    const change = (control, value) => {
+      control.value = value;
+      control.dispatchEvent(new a.w.Event('change'));
+    };
+    assert.deepEqual([rows.value, columns.value, width.value], ['3', '3', '60']);
+    a.over('first'); await a.tick(0);
+    const grid = a.root.querySelector('.thumbnails');
+    const firstImage = grid.firstElementChild, droppedImage = grid.children[8];
+    change(rows, '2');
+    assert.equal(grid.childElementCount, 6);
+    change(columns, '5');
+    change(width, '96');
+    assert.equal(grid.childElementCount, 10);
+    assert.equal(grid.style.getPropertyValue('--thumbnail-columns'), '5');
+    assert.equal(grid.style.getPropertyValue('--thumbnail-width'), '96px');
+    assert.equal(grid.firstElementChild, firstImage);
+    assert.equal(a.calls.length, 1);
+    for (let index = 1; index < 10; index++) await a.tick(80);
+    assert.equal(grid.lastElementChild.src, 'https://e-hentai.org/thumbs/10.jpg');
+    assert.equal(droppedImage.hasAttribute('src'), false);
+    change(rows, '1.5'); change(columns, '7'); change(width, '');
+    assert.deepEqual([rows.value, columns.value, width.value], ['2', '5', '96']);
+    const reopened = open('exhentai.org', a.store.get(uiKey));
+    try {
+      assert.deepEqual([rows.id, columns.id, width.id].map(id => reopened.tool.getElementById(id).value), ['2', '5', '96']);
+    } finally { reopened.dom.window.close(); }
+    a.tool.getElementById('hover-enabled').click();
+    assert.equal(width.matches(':disabled'), true);
   } finally { a.dom.window.close(); }
 });
 

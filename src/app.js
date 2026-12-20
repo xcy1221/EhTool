@@ -52,7 +52,16 @@ function mount(input) {
         <div id="presets"></div>
       </div></details>
       <details class="block" data-section="settings"><summary>设置</summary><div class="block-content"><details data-section="site"><summary>站点行为</summary><label class="exact"><input id="gallery-new-tab" type="checkbox" checked> 点击画廊时在新标签页打开</label><label class="exact"><input id="gallery-focus" type="checkbox" checked> 打开画廊后切换到新标签页</label><p id="gallery-focus-hint" class="hint"></p></details>
-      <details data-section="hover"><summary>悬停标签</summary><label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label><label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label><fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset><p class="hint">默认等待 1 秒，支持 0–10 秒；移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p></details>
+      <details data-section="hover"><summary>悬停标签</summary>
+        <label class="exact"><input id="hover-enabled" type="checkbox"> 悬停画廊后在右侧显示标签和缩略图</label>
+        <label>悬停等待（秒）<input id="hover-delay" type="number" min="0" max="10" step="0.1"></label>
+        <fieldset id="hover-groups"><legend>显示的标签组</legend></fieldset>
+        <fieldset id="hover-thumbnail-settings"><legend>缩略图布局</legend><div class="toolbar">
+          ${Object.values(HOVER_THUMBNAIL_FIELDS).map(({ id, label, min, max }) => `
+            <label class="grow">${label}<input id="${id}" type="number" min="${min}" max="${max}" step="1"></label>`).join('')}
+        </div></fieldset>
+        <p class="hint">默认等待 1 秒，支持 0–10 秒。移开后保留预览，可点击 × 关闭。首次悬停需读取画廊详情页。窄屏显示在右下角。</p>
+      </details>
       <details data-section="comments"><summary>评论区设置</summary><label class="exact"><input id="comments-enabled" type="checkbox"> 画廊详情页显示评论区收起按钮</label><label class="exact"><input id="comments-collapsed" type="checkbox"> 打开画廊时默认收起评论区</label><p class="hint">详情页可随时展开或收起；设置在下次打开画廊时生效。</p></details>
       <details data-section="dictionary"><summary>词库与高级设置</summary>
         <label class="exact"><input id="exact" type="checkbox" checked> 新添加的标签使用完整名称匹配</label>
@@ -329,6 +338,8 @@ function mount(input) {
     $('hover-enabled').checked = settings.enabled;
     $('hover-delay').value = settings.delay; $('hover-delay').disabled = !settings.enabled;
     $('hover-groups').disabled = !settings.enabled;
+    $('hover-thumbnail-settings').disabled = !settings.enabled;
+    for (const [key, { id }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) $(id).value = settings[key];
     root.querySelectorAll('[data-hover-group]').forEach(control => { control.checked = settings.groups.includes(control.value); });
   }
   function saveHover(patch) {
@@ -344,6 +355,18 @@ function mount(input) {
     saveHover({ delay });
   });
   $('hover-groups').addEventListener('change', () => saveHover({ groups: [...root.querySelectorAll('[data-hover-group]:checked')].map(control => control.value) }));
+  for (const [key, { id, label, min, max }] of Object.entries(HOVER_THUMBNAIL_FIELDS)) {
+    const control = $(id);
+    control.addEventListener('change', () => {
+      const value = boundedNumber(control.valueAsNumber, null, min, max);
+      if (value === null) {
+        renderHoverSettings();
+        status(`${label}请填写 ${min}–${max} 之间的整数。`, true);
+        return;
+      }
+      saveHover({ [key]: value });
+    });
+  }
   const commentsPrefs = readUI().comments;
   $('comments-enabled').checked = commentsPrefs.enabled;
   $('comments-collapsed').checked = commentsPrefs.collapsed;

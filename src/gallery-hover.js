@@ -57,15 +57,29 @@ function parseGalleryThumbnails(doc, galleryUrl) {
     if (!src) continue;
     thumbnails.push({ src, sprite, index: page.index });
     seen.add(page.index);
-    if (thumbnails.length === 9) break;
   }
-  return thumbnails;
+  const maxCount = HOVER_THUMBNAIL_FIELDS.thumbnailRows.max * HOVER_THUMBNAIL_FIELDS.thumbnailColumns.max;
+  return thumbnails.sort((first, second) => first.index - second.index).slice(0, maxCount);
+}
+
+function loadGallerySprite(src, sprites) {
+  if (!sprites.has(src)) {
+    const image = new Image();
+    const loaded = new Promise(resolve => {
+      image.addEventListener('load', () => resolve(image), { once: true });
+      image.addEventListener('error', () => resolve(null), { once: true });
+    });
+    sprites.set(src, loaded);
+    image.src = src;
+  }
+  return sprites.get(src);
 }
 
 function setupGalleryHover(toolRoot, displayName) {
   if (/^\/(?:g|s)\//.test(location.pathname) || document.getElementById('eh-gallery-hover')) return;
   let config = readUI().hover;
   let hovered = null, timer = null, request = null, revision = 0, current = null;
+  let thumbnailPreview = null;
   const cache = new Map();
   const host = document.createElement('aside');
   host.id = 'eh-gallery-hover'; host.hidden = true;
@@ -108,38 +122,77 @@ function setupGalleryHover(toolRoot, displayName) {
   function render(info) {
     root.getElementById('hover-title').textContent = info.title;
     renderTags(info);
-    if (!info.thumbnails.length) return;
-    const preview = document.createElement('div'); preview.id = 'hover-thumbnails';
-    const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
-    const grid = document.createElement('div'); grid.className = 'thumbnails';
-    preview.append(heading, grid);
-    content.append(preview);
-    for (const { src, sprite, index } of info.thumbnails) {
-      const image = document.createElement('img');
-      image.decoding = 'async';
-      image.alt = `第 ${index} 页缩略图`;
-      let item = image;
-      if (sprite) {
-        const { width, height, x, y } = sprite;
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        canvas.setAttribute('role', 'img');
-        canvas.setAttribute('aria-label', image.alt);
-        image.addEventListener('load', () => canvas.getContext('2d')?.drawImage(image, x, y, width, height, 0, 0, width, height), { once: true });
-        item = canvas;
-      }
-      image.addEventListener('error', () => {
-        item.remove();
-        if (!grid.childElementCount) preview.remove();
-      }, { once: true });
-      grid.append(item);
-      image.src = src;
+    renderThumbnails(info.thumbnails);
+  }
+  function createThumbnail({ src, sprite, index }, preview) {
+    const label = `第 ${index} 页缩略图`;
+    const item = document.createElement(sprite ? 'canvas' : 'img');
+    function removeFailedImage() {
+      item.remove();
+      preview.element.hidden = !preview.grid.childElementCount;
     }
+    if (!sprite) {
+      item.decoding = 'async';
+      item.alt = label;
+      item.addEventListener('error', removeFailedImage, { once: true });
+      return { item, start() { item.src = src; } };
+    }
+    const { width, height, x, y } = sprite;
+    item.width = width;
+    item.height = height;
+    item.setAttribute('role', 'img');
+    item.setAttribute('aria-label', label);
+    return {
+      item,
+      async start() {
+        const image = await loadGallerySprite(src, preview.sprites);
+        if (!item.isConnected) return;
+        if (image) item.getContext('2d')?.drawImage(image, x, y, width, height, 0, 0, width, height);
+        else removeFailedImage();
+      },
+    };
+  }
+  function startThumbnails(preview) {
+    preview.timer = null;
+    if (preview.next >= preview.items.length) return;
+    preview.items[preview.next++].start();
+    preview.timer = setTimeout(() => startThumbnails(preview), 80);
+  }
+  function renderThumbnails(thumbnails) {
+    if (!thumbnails.length) return;
+    if (!thumbnailPreview) {
+      const element = document.createElement('div'); element.id = 'hover-thumbnails';
+      const heading = document.createElement('h3'); heading.textContent = '缩略图预览';
+      const grid = document.createElement('div'); grid.className = 'thumbnails';
+      element.append(heading, grid);
+      content.append(element);
+      thumbnailPreview = { element, grid, items: [], sprites: new Map(), next: 0, timer: null };
+    }
+    const preview = thumbnailPreview;
+    const { thumbnailRows, thumbnailColumns, thumbnailWidth } = config;
+    preview.grid.style.setProperty('--thumbnail-columns', thumbnailColumns);
+    preview.grid.style.setProperty('--thumbnail-width', `${thumbnailWidth}px`);
+    const count = Math.min(thumbnails.length, thumbnailRows * thumbnailColumns);
+    while (preview.items.length > count) preview.items.pop().item.remove();
+    preview.next = Math.min(preview.next, count);
+    for (let index = preview.items.length; index < count; index++) {
+      const entry = createThumbnail(thumbnails[index], preview);
+      preview.items.push(entry);
+      preview.grid.append(entry.item);
+    }
+    preview.element.hidden = !preview.grid.childElementCount;
+    if (preview.timer === null) startThumbnails(preview);
+  }
+  function hide() {
+    host.hidden = true;
+    if (!thumbnailPreview) return;
+    clearTimeout(thumbnailPreview.timer);
+    thumbnailPreview.element.remove();
+    thumbnailPreview = null;
   }
   function cancel() {
     clearTimeout(timer); timer = null; revision++;
-    if (request) { clearTimeout(request.timeout); request.controller.abort(); request = null; host.hidden = true; }
+    if (request) { clearTimeout(request.timeout); request.controller.abort(); request = null; hide(); }
   }
   function galleryAt(target) {
     if (!target?.closest || host.contains(target) || toolRoot.host.contains(target)) return null;
@@ -159,7 +212,6 @@ function setupGalleryHover(toolRoot, displayName) {
   async function show(gallery, ticket) {
     if (ticket !== revision || !gallery.element.isConnected) return;
     place(); host.hidden = false; current = null;
-    root.getElementById('hover-thumbnails')?.remove();
     content.scrollTop = 0;
     root.getElementById('hover-title').textContent = gallery.title;
     if (cache.has(gallery.url)) {
@@ -196,7 +248,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (next?.element === hovered?.element && next?.url === hovered?.url) return;
     cancel(); hovered = next;
     if (!next) return;
-    host.hidden = true;
+    hide();
     const ticket = revision;
     timer = setTimeout(() => show(next, ticket), config.delay * 1000);
   }
@@ -206,24 +258,27 @@ function setupGalleryHover(toolRoot, displayName) {
     if (next?.element === hovered.element && next.url === hovered.url) return;
     cancel(); hovered = null;
   }
-  root.getElementById('hover-close').addEventListener('click', () => { cancel(); host.hidden = true; });
+  root.getElementById('hover-close').addEventListener('click', () => { cancel(); hide(); });
   document.addEventListener('mouseover', enter);
   document.addEventListener('mouseout', leave);
   window.addEventListener('resize', place);
   const listObserver = new MutationObserver(() => {
-    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; host.hidden = true; }
+    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; hide(); }
   });
   listObserver.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('pagehide', event => {
-    cancel(); hovered = null; host.hidden = true;
+    cancel(); hovered = null; hide();
     if (event.persisted) return;
     document.removeEventListener('mouseover', enter); document.removeEventListener('mouseout', leave);
     window.removeEventListener('resize', place); themeObserver.disconnect(); listObserver.disconnect();
   });
   return { refresh() {
     config = readUI().hover;
-    if (!config.enabled) { cancel(); hovered = null; host.hidden = true; }
-    else if (current && !host.hidden) renderTags(current);
+    if (!config.enabled) { cancel(); hovered = null; hide(); }
+    else if (current && !host.hidden) {
+      renderTags(current);
+      renderThumbnails(current.thumbnails);
+    }
     else if (hovered) { const next = hovered; cancel(); timer = setTimeout(() => show(next, revision), config.delay * 1000); }
   } };
 }
