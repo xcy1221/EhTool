@@ -32,6 +32,15 @@
 .reader-heading, .reader-actions { flex-wrap:wrap; min-width:0; }
 .reader-heading h1 { margin:0; font-size:16px; font-weight:650; }
 #reader-progress { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+#reader-download { display:inline-flex; align-items:center; gap:5px; margin-inline-start:6px; color:var(--include); white-space:nowrap; }
+.reader-transfer { flex:1 0 100%; min-width:0; display:flex; align-items:center; gap:10px; padding-top:7px; border-top:1px solid var(--border); }
+#reader-download-status { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.reader-transfer[data-error] #reader-download-status { color:var(--exclude); }
+#reader-download-progress { appearance:none; flex:1; min-width:32px; height:6px; border:0; border-radius:3px; overflow:hidden; background:var(--border); }
+#reader-download-progress::-webkit-progress-bar { background:var(--border); }
+#reader-download-progress::-webkit-progress-value { background:var(--focus); }
+#reader-download-progress::-moz-progress-bar { background:var(--focus); }
+#reader-download-cancel { flex:none; margin-inline-start:auto; min-height:28px; padding:3px 8px; font-size:12px; }
 button, summary, input, select { font:inherit; }
 button, summary, #reader-gallery {
   border:1px solid var(--border);
@@ -94,6 +103,8 @@ figcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radiu
   .reader-bar { gap:6px; padding:7px; }
   .reader-heading { width:100%; }
   .reader-heading h1 { font-size:14px; }
+  #reader-download { margin-inline-start:auto; }
+  .reader-transfer { gap:6px; }
   button, summary, #reader-gallery { min-height:32px; padding:4px 7px; font-size:12px; }
   .reader-actions, .reader-pagination { gap:4px; }
   .reader-settings { inset-inline:-1px; width:auto; max-width:none; }

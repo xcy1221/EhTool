@@ -28,8 +28,11 @@ function parseReaderPage(doc, value) {
     }
     return null;
   }
-  const counters = [...doc.querySelectorAll('#i2 .sn span, #i4 .sn span, .sn span')].map(el => Number(el.textContent.trim())).filter(Number.isInteger);
-  const total = counters.findLast(number => number >= page.index) || null;
+  const counter = doc.querySelector('#i2 .sn, #i4 .sn, .sn');
+  const count = counter?.textContent.replace(/,/g, '').match(/(\d+)\s*\/\s*(\d+)/);
+  const last = readerPage(doc.querySelector('a#last[href]')?.getAttribute('href'), value);
+  const total = Number(count?.[1]) === page.index && Number(count[2]) >= page.index ? Number(count[2])
+    : last?.gid === page.gid && last.index >= page.index ? last.index : null;
   const gallery = links.map(link => {
     try {
       const url = new URL(link.getAttribute('href'), value);
@@ -40,6 +43,33 @@ function parseReaderPage(doc, value) {
     ...page, imageUrl: imageUrl.href, reloadUrl: reloadToken ? reload.href : null, prev: adjacent(-1, '#prev'), next: adjacent(1, '#next'), first: page.index === 1 ? page.url : adjacent(1 - page.index, '#first'), total, gallery,
     width: image.naturalWidth || Number(image.getAttribute('width')) || parseFloat(image.style.width) || 0,
     height: image.naturalHeight || Number(image.getAttribute('height')) || parseFloat(image.style.height) || 0,
+  };
+}
+// 两个入口共享正在读取的页面和已解析的地址。取消其中一方时，另一方仍可单独继续。
+function createReaderPageLoader(initial) {
+  const pages = new Map([[initial.index, initial]]);
+  async function request(url, index, signal, refresh) {
+    const target = readerPage(url);
+    if (target?.gid !== initial.gid || target.index !== index) throw new Error('缺少同一画廊的图片页地址。');
+    const response = await fetch(url, { credentials: 'same-origin', cache: refresh ? 'reload' : 'default', signal, redirect: 'error' });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const page = readerPage(response.url || url);
+    if (page?.gid !== initial.gid || page.index !== index) throw new Error('图片页发生跳转，请返回原页检查。');
+    return parseReaderPage(new DOMParser().parseFromString(await response.text(), 'text/html'), page.url);
+  }
+  return async (url, index, signal, refresh = false) => {
+    if (!refresh && pages.has(index)) {
+      try { return await pages.get(index); }
+      catch (error) { if (error.name !== 'AbortError') throw error; }
+    }
+    signal.throwIfAborted();
+    const pending = request(url, index, signal, refresh);
+    pages.set(index, pending);
+    try { return await pending; }
+    catch (error) {
+      if (pages.get(index) === pending) pages.delete(index);
+      throw error;
+    }
   };
 }
 function readerBounds(first, last, direction, config, total) {
@@ -100,6 +130,10 @@ function setupContinuousReader() {
         <div class="reader-heading">
           <a id="reader-gallery">‹ 画廊</a>
           <h1>连续阅读</h1><span id="reader-progress" role="status"></span>
+          <button id="reader-download" type="button" title="整本阅读图打包为 ZIP，会消耗浏览配额">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
+            <span>下载画廊</span>
+          </button>
         </div>
         <div class="reader-actions">
           <div class="reader-pagination" role="group" aria-label="逐页浏览">
@@ -143,6 +177,11 @@ function setupContinuousReader() {
           <button id="reader-theme" type="button"></button>
           <button id="reader-close" type="button">返回原页</button>
         </div>
+        <div class="reader-transfer" hidden>
+          <span id="reader-download-status" role="status"></span>
+          <progress id="reader-download-progress" aria-label="画廊下载进度"></progress>
+          <button id="reader-download-cancel" type="button">取消下载</button>
+        </div>
       </header>
       <main id="reader-scroll" tabindex="0" aria-label="纵向连续阅读"><div id="reader-pages"></div></main>`;
     const $ = id => root.getElementById(id);
@@ -159,6 +198,8 @@ function setupContinuousReader() {
     let bounds = readerBounds(initial.index, initial.index, direction, config, total);
     let windowIndices = readerWindow(initial.index, initial.index, direction, config, total);
     const records = new Map(), tasks = new Map();
+    const readPage = createReaderPageLoader(initial);
+    const stopDownload = setupReaderDownload($, initial, readPage);
     let viewAnchor = null, viewWidth = scroll.clientWidth, viewCenter = 0.5;
     function ordered() { return [...records.values()].sort((a, b) => a.index - b.index); }
     function inside(index) { return windowIndices.has(index); }
@@ -314,11 +355,7 @@ function setupContinuousReader() {
       const timer = setTimeout(() => { timedOut = true; controller.abort(); }, config.timeout);
       (async () => {
         const target = record.refresh && record.reloadUrl ? record.reloadUrl : record.url;
-        const response = await fetch(target, { credentials: 'same-origin', cache: record.refresh ? 'reload' : 'default', signal: controller.signal });
-        if (!response.ok) throw new Error('HTTP ' + response.status);
-        const page = readerPage(response.url || record.url);
-        if (page?.gid !== initial.gid || page.index !== record.index) throw new Error('图片页发生跳转，请返回原页检查。');
-        const info = parseReaderPage(new DOMParser().parseFromString(await response.text(), 'text/html'), page.url);
+        const info = await readPage(target, record.index, controller.signal, record.refresh);
         if (!active || task.cancelled) return;
         preservePosition(() => { record.info = info; record.reloadUrl = info.reloadUrl; record.refresh = false; layout(record); });
         if (info.total) total = info.total;
@@ -617,6 +654,7 @@ function setupContinuousReader() {
     stop = () => {
       if (!active) return;
       restoring = true; active = false; cancelAnimationFrame(frame);
+      stopDownload();
       pauseAuto();
       for (const task of tasks.values()) task.cancel();
       tasks.clear();
