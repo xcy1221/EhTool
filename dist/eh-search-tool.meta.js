@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.13
+// @version      0.5.14
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、连续阅读与阅读图下载
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.13
+// @version      0.5.14
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、连续阅读与阅读图下载
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -223,10 +223,14 @@ function setupGalleryLinks() {
   let enabled = settings?.galleryNewTabs !== false;
   let focus = settings?.galleryFocus !== false;
   const originals = new Map();
-  function isGallery(link) {
+  function shouldOpenInNewTab(link) {
     try {
       const url = new URL(link.href);
-      return url.protocol === 'https:' && ['e-hentai.org', 'exhentai.org'].includes(url.hostname) && /^\/g\/\d+\/[a-z0-9]+\/?$/i.test(url.pathname);
+      if (url.protocol !== 'https:' || !['e-hentai.org', 'exhentai.org'].includes(url.hostname)) return false;
+      const path = url.pathname.replace(/\/$/, '');
+      if (!/^\/g\/\d+\/[a-z0-9]+$/i.test(path)) return false;
+      // Keep navigation within this gallery native, including page one without ?p=.
+      return url.origin !== location.origin || path !== location.pathname.replace(/\/$/, '');
     } catch { return false; }
   }
   function restore(link, original) {
@@ -234,7 +238,7 @@ function setupGalleryLinks() {
     if (original.rel === null) link.removeAttribute('rel'); else link.setAttribute('rel', original.rel);
   }
   function update(link) {
-    if (!enabled || !isGallery(link)) {
+    if (!enabled || !shouldOpenInNewTab(link)) {
       if (originals.has(link)) { restore(link, originals.get(link)); originals.delete(link); }
       return;
     }
@@ -250,7 +254,7 @@ function setupGalleryLinks() {
   document.addEventListener('click', event => {
     if (!enabled || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || typeof GM_openInTab !== 'function') return;
     const link = event.target?.closest?.('a[href]');
-    if (!link || link.hasAttribute('download') || !isGallery(link)) return;
+    if (!link || link.hasAttribute('download') || !shouldOpenInNewTab(link)) return;
     try { GM_openInTab(link.href, { active: focus, insert: true, setParent: true }); }
     catch { return; }
     event.preventDefault();

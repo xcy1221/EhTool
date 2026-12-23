@@ -98,7 +98,9 @@ try {
   const chinese = reopened.getByRole('button', { name: '排除此标签 language:chinese', exact: true });
   assert.equal(await chinese.textContent(), '中文');
   assert.equal(await chinese.locator('*').count(), 0);
-  await context.route('https://e-hentai.org/g/123/abcdef/', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<meta charset="utf-8"><title>Fixture gallery</title><p>Local test fixture</p><div id="cdiv"><p>模拟评论</p><textarea>保留评论草稿</textarea></div>' }));
+  const galleryUrl = 'https://e-hentai.org/g/123/abcdef/';
+  await context.route(galleryUrl, route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<meta charset="utf-8"><title>Fixture gallery</title><a href="?p=1">2</a><div id="cdiv"><p>模拟评论</p><textarea>保留评论草稿</textarea></div>' }));
+  await context.route(galleryUrl + '?p=1', route => route.fulfill({ contentType: 'text/html', body: '<a href="/g/123/abcdef/">1</a>' }));
   await page.evaluate(() => {
     const link = document.createElement('a'); link.id = 'fixture-gallery'; link.href = 'https://e-hentai.org/g/123/abcdef/'; link.textContent = '模拟画廊链接'; document.querySelector('main').append(link);
   });
@@ -114,6 +116,13 @@ try {
   await commentsToggle.click(); assert.equal(await popup.locator('#cdiv').isVisible(), true);
   assert.equal(await popup.locator('#cdiv textarea').inputValue(), '保留评论草稿');
   await popup.screenshot({ path: 'test-results/gallery-comments.png' });
+  const tabCount = context.pages().length;
+  for (const [number, url] of [['2', galleryUrl + '?p=1'], ['1', galleryUrl]]) {
+    await popup.getByRole('link', { name: number, exact: true }).click();
+    await popup.waitForURL(url, { timeout: 5000 });
+    assert.equal(context.pages().length, tabCount, 'Pagination must stay in the gallery tab');
+    if (number === '2') await popup.addScriptTag({ path: 'dist/eh-search-tool.user.js' });
+  }
   await popup.close();
   await reopened.locator('#clear').click();
   await reopened.locator('[data-add-mode=or]').click();
@@ -162,7 +171,7 @@ try {
   await reopened.locator('#fill').click();
   assert.equal(await reopened.locator('#launcher').isVisible(), true, 'Mobile fill should reveal native form');
   assert.deepEqual(errors, []);
-  console.log('Browser passed: direct search, search and settings navigation, gallery comments, native filters, persistent history and theme, mobile layout.');
+  console.log('Browser passed: direct search, search and settings navigation, gallery comments and pagination, native filters, persistent history and theme, mobile layout.');
 } finally {
   await context?.close();
   server.kill();

@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { JSDOM } from 'jsdom';
 const script = readFileSync('dist/eh-search-tool.user.js', 'utf8');
-function open(store = new Map(), withForm = true, withApi = true) {
-  const dom = new JSDOM(`${withForm ? '<form><input name="f_search"></form>' : ''}<a id="gallery" href="/g/123/abcdef/" target="_self" rel="nofollow">Gallery</a><a id="ex" href="https://exhentai.org/g/456/abc123/">Other gallery</a><a id="page" href="/?page=2">Next</a><a id="image" href="/s/abc/123-1">Image</a><a id="outside" href="https://example.com/g/123/abcdef/">Outside</a>`, { url: 'https://e-hentai.org/', runScripts: 'outside-only' });
+function open(store = new Map(), withForm = true, withApi = true, url = 'https://e-hentai.org/') {
+  const dom = new JSDOM(`${withForm ? '<form><input name="f_search"></form>' : ''}<a id="gallery" href="/g/123/abcdef/" target="_self" rel="nofollow">Gallery</a><a id="ex" href="https://exhentai.org/g/456/abc123/">Other gallery</a><a id="page" href="/?page=2">Next</a><a id="image" href="/s/abc/123-1">Image</a><a id="outside" href="https://example.com/g/123/abcdef/">Outside</a>`, { url, runScripts: 'outside-only' });
   dom.window.GM_getValue = (key, fallback) => structuredClone(store.get(key) ?? fallback);
   dom.window.GM_setValue = (key, value) => store.set(key, JSON.parse(JSON.stringify(value)));
   const opened = [];
@@ -18,6 +18,41 @@ test('new tab default only targets gallery links on both sites, including pages 
     for (const id of ['gallery', 'ex']) assert.equal(app.doc.getElementById(id).target, '_blank');
     assert.equal(app.doc.getElementById('gallery').rel, 'nofollow noopener');
     for (const id of ['page', 'image', 'outside']) assert.equal(app.doc.getElementById(id).target, '');
+  } finally { app.dom.window.close(); }
+});
+
+for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': gallery pagination stays native while other galleries still open in new tabs', async () => {
+  const app = open(new Map(), false, true, `https://${site}/g/123/abcdef/?p=1`);
+  try {
+    const first = app.doc.getElementById('gallery');
+    const next = app.doc.createElement('a');
+    next.href = '?p=2#top';
+    next.innerHTML = '<span>3</span>';
+    app.doc.body.append(next);
+    const other = app.doc.getElementById('ex');
+    other.href = '/g/456/abc123/?p=2';
+    await new Promise(resolve => app.dom.window.setTimeout(resolve, 0));
+    assert.equal(first.target, '_self');
+    assert.equal(first.rel, 'nofollow');
+    assert.equal(next.target, '');
+    assert.equal(next.rel, '');
+    assert.equal(other.target, '_blank');
+
+    const native = [];
+    app.doc.addEventListener('click', event => {
+      if (!event.defaultPrevented) native.push(event.target.closest('a'));
+      event.preventDefault(); // Avoid jsdom navigation.
+    });
+    next.firstElementChild.click();
+    first.click();
+    other.click();
+    assert.deepEqual(native, [next, first]);
+    assert.deepEqual(app.opened.map(tab => tab.url), [other.href]);
+
+    other.href = '/g/123/abcdef?p=0';
+    await new Promise(resolve => app.dom.window.setTimeout(resolve, 0));
+    assert.equal(other.target, '');
+    assert.equal(other.rel, '');
   } finally { app.dom.window.close(); }
 });
 
