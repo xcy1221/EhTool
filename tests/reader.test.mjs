@@ -76,6 +76,11 @@ test('parser uses same-gallery adjacent links and rejects broken pages', () => {
     doc.querySelector('#next').href = 'https://exhentai.org/s/token4/123-4';
     doc.body.insertAdjacentHTML('beforeend', '<a href="/s/other/999-4">Wrong gallery</a><a href="/s/token4/123-4">Valid fallback</a>');
     const parsed = dom.window.parsePage(doc, urlFor(3));
+    assert.equal(parsed.animated, false);
+    for (const value of ['/image/3.GIF?token=abc', '/image/3.apng', '/h/123-800-1200-gif/opaque']) {
+      doc.querySelector('#img').setAttribute('src', value);
+      assert.equal(dom.window.parsePage(doc, urlFor(3)).animated, true);
+    }
     assert.equal(parsed.next, urlFor(4)); assert.equal(parsed.prev, urlFor(2));
     assert.equal(parsed.first, urlFor(1));
     assert.equal(parsed.total, 20); assert.equal(parsed.width, 400); assert.equal(parsed.height, 800);
@@ -378,6 +383,35 @@ test('scrolling reuses preloaded images and leaves released placeholders untouch
     app.scroll.scrollTop += 10; app.scroll.dispatchEvent(new app.window.Event('scroll'));
     await new Promise(resolve => app.window.requestAnimationFrame(resolve));
     assert.equal(first.querySelector('.placeholder').firstChild, text);
+  } finally { app.close(); }
+});
+
+test('visible GIFs can load together while background images wait without cancelling or restarting requests', async () => {
+  const app = open(1, { reader: { ahead: 2, behind: 1 } }, null, w => {
+    const image = w.document.getElementById('img');
+    w.Element.prototype.setAttribute.call(image, 'src', 'https://images.example/1.gif');
+    Object.defineProperty(image, 'complete', { value: false, configurable: true });
+    const fetch = w.fetch;
+    w.fetch = async (url, options) => {
+      const response = await fetch(url, options);
+      return { ...response, text: async () => (await response.text()).replace('.jpg', '.GIF?size=full') };
+    };
+  });
+  try {
+    const item = n => app.root.querySelector('[data-page="' + n + '"]');
+    await until(() => item(3) && app.requests.length === 2);
+    assert.deepEqual(app.imageRequests, []);
+    app.scroll.scrollTop = 450;
+    app.scroll.dispatchEvent(new app.window.Event('scroll'));
+    await until(() => item(2).dataset.state === 'loaded');
+    assert.equal(item(1).dataset.state, 'loading');
+    assert.equal(item(1).querySelector('img'), app.native);
+    assert.equal(item(2).querySelector('img').fetchPriority, 'high');
+    assert.deepEqual(app.imageRequests, ['https://images.example/2.GIF?size=full']);
+    app.native.dispatchEvent(new app.window.Event('load'));
+    await until(() => item(4)?.dataset.state === 'loaded');
+    assert.equal(item(3).querySelector('img').fetchPriority, 'low');
+    assert.deepEqual(app.imageRequests.map(url => new URL(url).pathname), ['/2.GIF', '/3.GIF', '/4.GIF']);
   } finally { app.close(); }
 });
 

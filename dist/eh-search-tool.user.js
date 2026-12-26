@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.17
+// @version      0.5.18
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、连续阅读与阅读图下载
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -935,6 +935,7 @@ function parseReaderPage(doc, value) {
   }).find(Boolean);
   return {
     ...page, imageUrl: imageUrl.href, reloadUrl: reloadToken ? reload.href : null, prev: adjacent(-1, '#prev'), next: adjacent(1, '#next'), first: page.index === 1 ? page.url : adjacent(1 - page.index, '#first'), total, gallery,
+    animated: /\.(?:gif|apng)$|[-/]gif\//i.test(imageUrl.pathname),
     last: last?.gid === page.gid && last.index === total ? last.url : null,
     width: image.naturalWidth || Number(image.getAttribute('width')) || parseFloat(image.style.width) || 0,
     height: image.naturalHeight || Number(image.getAttribute('height')) || parseFloat(image.style.height) || 0,
@@ -1164,9 +1165,14 @@ function setupContinuousReader() {
       return { first: Number(first.dataset.page), last: Number(last.dataset.page) };
     }
     function updateImageVisibility(pages, range) {
-      // 在现有缓存内让上下各一张提前参与绘制，避免翻页时等下一帧才显示。
+      // 已加载的上下各一张保持就绪，离屏动图下载期间无需播放不完整的帧。
       for (const record of pages) {
-        record.element.toggleAttribute('data-offscreen', record.index < range.first - 1 || record.index > range.last + 1);
+        const distance = Math.max(range.first - record.index, record.index - range.last);
+        const pending = record.info?.animated && record.element.dataset.state === 'loading';
+        record.element.toggleAttribute('data-offscreen', distance > 1 || (distance > 0 && pending));
+        if (pending && distance <= 0 && record.image !== nativeImage && record.image.fetchPriority === 'low') {
+          record.image.fetchPriority = 'high';
+        }
       }
     }
     function alignToPage(record) {
@@ -1333,11 +1339,14 @@ function setupContinuousReader() {
         if (info.first) firstUrl = info.first;
       })().then(() => finish(record, task), error => finish(record, task, timedOut ? new Error('请求超时') : error)).finally(() => clearTimeout(timer));
     }
-    function loadImage(record) {
+    function loadImage(record, visibleNow) {
       const useNative = !nativeTaken && record.index === initial.index && nativeImage.getAttribute('src') && nativeImage.src === record.info.imageUrl;
       const image = useNative ? nativeImage : document.createElement('img');
       if (useNative) { nativeTaken = true; nativeImage.removeAttribute('style'); }
-      else { image.alt = '第 ' + record.index + ' 张'; image.decoding = 'async'; }
+      else {
+        image.alt = '第 ' + record.index + ' 张'; image.decoding = 'async';
+        if (record.info.animated) image.fetchPriority = visibleNow ? 'high' : 'low';
+      }
       const task = { kind: 'image', cancelled: false, finished: false, cancel() { this.cancelled = true; cleanup(); release(record); } };
       tasks.set(record.index, task); record.image = image;
       record.element.dataset.state = 'loading'; record.placeholder.textContent = '正在加载图片…';
@@ -1395,19 +1404,26 @@ function setupContinuousReader() {
         clearRetry(record); record.recoveries = 0; release(record);
       }
       const pages = windowRecords();
-      updateImageVisibility(pages, range);
+      const inView = record => record.index >= range.first && record.index <= range.last;
       const priority = record => {
-        if (record.index >= range.first && record.index <= range.last) return -1000;
+        if (inView(record)) return -1000;
         if (record.index < bounds.first && inside(record.index)) return direction > 0 ? total - range.last + record.index : 100 + total - range.last + record.index;
         return direction > 0
           ? record.index > range.last ? record.index - range.last : 100 + range.first - record.index
           : record.index < range.first ? range.first - record.index : 100 + record.index - range.last;
       };
       const queue = pages.filter(record => !record.image && !record.error && record.retryTimer === null && !tasks.has(record.index)).sort((a, b) => priority(a) - priority(b));
+      // 动图逐帧到达。保留可见图片的并发，后台动图逐张传输，目录和图片页仍可提前解析。
+      const loading = [...tasks].filter(([, task]) => task.kind === 'image').map(([index]) => records.get(index));
       for (const record of queue) {
         if (tasks.size >= config.concurrency) break;
-        if (record.info) loadImage(record); else fetchPage(record);
+        if (!record.info) { fetchPage(record); continue; }
+        const visibleNow = inView(record);
+        if (!visibleNow && loading.length && (record.info.animated || loading.some(item => item.info.animated))) continue;
+        loadImage(record, visibleNow);
+        loading.push(record);
       }
+      updateImageVisibility(pages, range);
     }
     function schedule() { if (active && !frame) frame = requestAnimationFrame(reconcile); }
     function resetAutoClock() {
@@ -1578,6 +1594,7 @@ function setupContinuousReader() {
       const page = add(adjacent.index, adjacent.url);
       if (!page.element.isConnected) mount(page);
       if (!page.element.isConnected) return;
+      page.element.removeAttribute('data-offscreen');
       const distance = page.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
       scroll.scrollBy({ top: distance, behavior: 'auto' });
       onScroll();

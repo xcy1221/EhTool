@@ -251,6 +251,52 @@ try {
     await context.close();
   }
 
+  // Hold the visible GIF, then scroll onto its pending neighbor before its response arrives.
+  {
+    const context = await newContext({ viewport: { width: 960, height: 760 } });
+    const page = await context.newPage(), origin = 'https://e-hentai.org', requests = [];
+    page.setDefaultTimeout(10000); page.on('pageerror', error => errors.push(error.message));
+    // GIF89a with an 800×1200 logical screen and two alternating single-pixel frames.
+    const gif = Buffer.from('R0lGODlhIAOwBIAAAM3c5oCToiH/C05FVFNDQVBFMi4wAwEAAAAh+QQEBQAAACwAAAAAAQABAAACAkQBACH5BAQFAAAALAAAAAABAAEAAAICTAEAOw==', 'base64');
+    let release6, release7;
+    const held6 = new Promise(resolve => { release6 = resolve; });
+    const held7 = new Promise(resolve => { release7 = resolve; });
+    await context.route(origin + '/s/**', route => {
+      const index = Number(new URL(route.request().url()).pathname.split('-').at(-1));
+      return route.fulfill({ contentType: 'text/html', body: html(index, origin).replace('.svg', '.gif') });
+    });
+    await context.route('https://reader-images.invalid/**', async route => {
+      const index = Number(route.request().url().match(/\/(\d+)\.gif$/)[1]);
+      requests.push(index);
+      if (index === 6) await held6;
+      if (index === 7) await held7;
+      await route.fulfill({ contentType: 'image/gif', body: gif });
+    });
+    try {
+      await page.goto(source(6, origin), { waitUntil: 'domcontentloaded' });
+      await page.addScriptTag({ content: script });
+      const host = page.locator('#eh-continuous-reader');
+      await host.locator('[data-page="6"][data-state="loading"] img').waitFor({ state: 'attached' });
+      await page.waitForTimeout(150);
+      assert.deepEqual(requests, [6], 'Keep bandwidth for the visible GIF until it finishes');
+      release6();
+      const nextImage = await host.locator('[data-page="7"][data-state="loading"] img').elementHandle();
+      await page.waitForTimeout(150);
+      assert.deepEqual(requests, [6, 7], 'Preload the next GIF first, one background GIF at a time');
+      await host.locator('#reader-next').click();
+      await page.waitForFunction(() => document.querySelector('#eh-continuous-reader').shadowRoot
+        .getElementById('reader-progress').textContent === '第 7 张 / 22');
+      await page.waitForTimeout(150);
+      assert.ok(await nextImage.evaluate(img => img.isConnected && !img.complete && img.getBoundingClientRect().height > 0));
+      assert.deepEqual(requests, [6, 7], 'Keep the in-flight GIF when it becomes visible');
+      release7();
+      await host.locator('[data-page="8"][data-state="loaded"]').waitFor({ state: 'attached' });
+      assert.ok(await nextImage.evaluate(img => img.isConnected && img.naturalHeight === 1200));
+      assert.equal(requests.filter(index => index === 7).length, 1);
+      await nextImage.dispose();
+    } finally { release6(); release7(); await context.close(); }
+  }
+
   // Resolve distant pages from the gallery index without walking through every image page.
   {
     const context = await newContext({ viewport: { width: 390, height: 844 } });
@@ -543,5 +589,5 @@ try {
     await context.close();
   }
   assert.deepEqual(errors, []);
-  console.log('Reader browser passed: page jumps, unified settings, image and smooth loops with end delay and pause cancellation, shared head/tail cache budget, EH/EX image-top paging, scaling, per-frame smooth motion, speed units, retry and native restoration.');
+  console.log('Reader browser passed: GIF loading priority and reuse, page jumps, unified settings, image and smooth loops with end delay and pause cancellation, shared head/tail cache budget, EH/EX image-top paging, scaling, per-frame smooth motion, speed units, retry and native restoration.');
 } finally { await browser.close(); }
