@@ -83,8 +83,16 @@ try {
     assert.ok(Math.abs(await position() - await host.locator('#reader-scroll').evaluate(el => el.getBoundingClientRect().top) - 8) < 2, 'Prepending moved the opened image');
     await page.screenshot({ path: 'test-results/reader-default-' + (origin.includes('exhentai') ? 'ex' : 'eh') + '.png' });
     const active = page.url();
+    const renderedPages = () => host.locator('figure img').evaluateAll(images =>
+      images.filter(image => image.getBoundingClientRect().height > 0).map(image => Number(image.parentElement.dataset.page)));
+    assert.deepEqual(await renderedPages(), [5, 6, 7], 'Keep both neighbors ready before turning a page');
+    const cachedImage = await host.locator('[data-page="8"] img').elementHandle();
+    assert.ok(await cachedImage.evaluate(image => image.naturalWidth > 0 && getComputedStyle(image).display === 'none'));
     await host.locator('#reader-next').click();
     await page.waitForFunction(() => document.getElementById('eh-continuous-reader').shadowRoot.getElementById('reader-progress').textContent === '第 7 张 / 22');
+    assert.deepEqual(await renderedPages(), [6, 7, 8]);
+    assert.ok(await cachedImage.evaluate(image => image.isConnected && image.getBoundingClientRect().height > 0));
+    await cachedImage.dispose();
     await host.locator('#reader-prev').click();
     await page.waitForFunction(() => document.getElementById('eh-continuous-reader').shadowRoot.getElementById('reader-progress').textContent === '第 6 张 / 22');
     await host.locator('#reader-scroll').focus();
@@ -243,6 +251,65 @@ try {
     await context.close();
   }
 
+  // Resolve distant pages from the gallery index without walking through every image page.
+  {
+    const context = await newContext({ viewport: { width: 390, height: 844 } });
+    await context.addInitScript(() => localStorage.setItem('eh-search-tool:ui:v1', JSON.stringify({ reader: { ahead: 0, behind: 0 } })));
+    const page = await context.newPage(), origin = 'https://e-hentai.org', pages = [];
+    page.setDefaultTimeout(10000); page.on('pageerror', error => errors.push(error.message));
+    await context.route(origin + '/g/123/abcdef/**', route => {
+      const p = Number(new URL(route.request().url()).searchParams.get('p'));
+      const links = [];
+      for (let i = 5 * p + 1; i <= Math.min(22, 5 * p + 5); i++) {
+        links.push('<a href="' + source(i, origin) + '">' + i + '</a>');
+      }
+      return route.fulfill({ contentType: 'text/html', body: '<div id="gdt">' + links.join('') + '</div>' });
+    });
+    await context.route(origin + '/s/**', route => {
+      const url = route.request().url(), index = Number(new URL(url).pathname.split('-').at(-1));
+      pages.push(index);
+      if (url !== source(index, origin)) return route.abort();
+      return route.fulfill({ contentType: 'text/html', body: html(index, origin) });
+    });
+    await context.route('https://reader-images.invalid/**', route => route.fulfill({
+      contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1200"/>',
+    }));
+    try {
+      const initial = source(1, origin);
+      await page.goto(initial); await page.addScriptTag({ content: script });
+      const host = page.locator('#eh-continuous-reader'), input = host.locator('#reader-jump-page'), jump = host.locator('#reader-jump');
+      const atPage = index => page.waitForFunction(index => {
+        const root = document.getElementById('eh-continuous-reader').shadowRoot;
+        return root.getElementById('reader-progress').textContent === '第 ' + index + ' 张 / 22' &&
+          root.querySelector('[data-page="' + index + '"]')?.dataset.state === 'loaded';
+      }, index);
+      await atPage(1);
+      assert.ok(await host.locator('.reader-bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth),
+        'Jump controls should fit the narrow toolbar');
+      await input.fill('23'); await jump.click();
+      await host.locator('#reader-jump-status').filter({ hasText: /\S/ }).waitFor();
+      assert.deepEqual(pages, [1], 'An invalid page must not start a request');
+      await input.fill('17'); await input.press('Enter'); await atPage(17);
+      assert.deepEqual(pages, [1, 17], 'Jumping must skip intermediate image pages');
+      await host.locator('#reader-next').click(); await atPage(18);
+      await host.locator('#reader-prev').click(); await atPage(17);
+      await input.fill('7'); await jump.click(); await atPage(7);
+      // Even with smooth scrolling selected, a manual jump must align a short final image.
+      const settings = host.locator('[data-section="reader-settings"] > summary');
+      await settings.click();
+      await host.locator('#reader-auto-mode').selectOption('smooth');
+      await host.locator('#reader-behind').fill('1'); await host.locator('#reader-behind').press('Tab');
+      await settings.click();
+      await input.fill('22'); await input.press('Enter');
+      await host.locator('[data-page="21"][data-state="loaded"]').waitFor({ state: 'attached' });
+      await atPage(22);
+      const offset = await host.locator('[data-page="22"]').evaluate(item =>
+        item.getBoundingClientRect().top - item.getRootNode().getElementById('reader-scroll').getBoundingClientRect().top);
+      assert.ok(Math.abs(offset) < 1, 'Jumping to a short last image should preserve the target page');
+      assert.equal(page.url(), initial, 'Jumping must stay in the active reader');
+    } finally { await context.close(); }
+  }
+
   for (const mode of ['page', 'smooth']) {
     const context = await newContext({ viewport: { width: 800, height: 700 } });
     await context.addInitScript(mode => localStorage.setItem('eh-search-tool:ui:v1', JSON.stringify({ reader: { ahead: 2, behind: 1, autoLoop: true, autoMode: mode, autoInterval: 1, autoSpeed: 1000 } })), mode);
@@ -272,7 +339,7 @@ try {
           if (status.includes('等待循环') && !window.loopWaitStarted) window.loopWaitStarted = performance.now();
           if (status === '已循环回首图。' && !window.loopCapture) {
             const first = root.querySelector('[data-page="1"]');
-            window.loopCapture = { elapsed: performance.now() - window.loopWaitStarted, offset: first.getBoundingClientRect().top - root.getElementById('reader-scroll').getBoundingClientRect().top, running: root.getElementById('reader-auto-toggle').getAttribute('aria-pressed') };
+            window.loopCapture = { elapsed: performance.now() - window.loopWaitStarted, offset: first.getBoundingClientRect().top - root.getElementById('reader-scroll').getBoundingClientRect().top, running: root.getElementById('reader-auto-toggle').getAttribute('aria-pressed'), imageHeight: first.querySelector('img').getBoundingClientRect().height };
           }
         }).observe(root.getElementById('reader-status'), { childList: true });
       });
@@ -290,6 +357,7 @@ try {
       const capture = await page.evaluate(() => window.loopCapture);
       assert.ok(capture.elapsed >= 950, 'Looping must honor the configured one-second interval');
       assert.ok(Math.abs(capture.offset) < 1, 'Looping must align the first image at the top');
+      assert.ok(capture.imageHeight > 0, 'The cached first image must be visible in the frame that loops');
       assert.equal(capture.running, 'true');
       await scroll.dispatchEvent('wheel');
       await host.locator('[data-section="reader-settings"] > summary').click();
@@ -475,5 +543,5 @@ try {
     await context.close();
   }
   assert.deepEqual(errors, []);
-  console.log('Reader browser passed: unified settings, image and smooth loops with end delay and pause cancellation, shared head/tail cache budget, EH/EX image-top paging, scaling, per-frame smooth motion, speed units, retry and native restoration.');
+  console.log('Reader browser passed: page jumps, unified settings, image and smooth loops with end delay and pause cancellation, shared head/tail cache budget, EH/EX image-top paging, scaling, per-frame smooth motion, speed units, retry and native restoration.');
 } finally { await browser.close(); }

@@ -41,13 +41,23 @@ function parseReaderPage(doc, value) {
   }).find(Boolean);
   return {
     ...page, imageUrl: imageUrl.href, reloadUrl: reloadToken ? reload.href : null, prev: adjacent(-1, '#prev'), next: adjacent(1, '#next'), first: page.index === 1 ? page.url : adjacent(1 - page.index, '#first'), total, gallery,
+    last: last?.gid === page.gid && last.index === total ? last.url : null,
     width: image.naturalWidth || Number(image.getAttribute('width')) || parseFloat(image.style.width) || 0,
     height: image.naturalHeight || Number(image.getAttribute('height')) || parseFloat(image.style.height) || 0,
   };
 }
-// 两个入口共享正在读取的页面和已解析的地址。取消其中一方时，另一方仍可单独继续。
+// 阅读、跳转和下载共享正在读取的页面和已解析的地址。
 function createReaderPageLoader(initial) {
   const pages = new Map([[initial.index, initial]]);
+  const links = new Map();
+  let perPage = 0;
+  function remember(info) {
+    for (const url of [info.first, info.prev, info.url, info.next, info.last]) {
+      if (url) links.set(readerPage(url).index, url);
+    }
+    return info;
+  }
+  remember(initial);
   async function request(url, index, signal, refresh) {
     const target = readerPage(url);
     if (target?.gid !== initial.gid || target.index !== index) throw new Error('缺少同一画廊的图片页地址。');
@@ -55,9 +65,11 @@ function createReaderPageLoader(initial) {
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const page = readerPage(response.url || url);
     if (page?.gid !== initial.gid || page.index !== index) throw new Error('图片页发生跳转，请返回原页检查。');
-    return parseReaderPage(new DOMParser().parseFromString(await response.text(), 'text/html'), page.url);
+    const html = await response.text();
+    signal.throwIfAborted();
+    return remember(parseReaderPage(new DOMParser().parseFromString(html, 'text/html'), page.url));
   }
-  return async (url, index, signal, refresh = false) => {
+  async function readPage(url, index, signal, refresh = false) {
     if (!refresh && pages.has(index)) {
       try { return await pages.get(index); }
       catch (error) { if (error.name !== 'AbortError') throw error; }
@@ -70,7 +82,36 @@ function createReaderPageLoader(initial) {
       if (pages.get(index) === pending) pages.delete(index);
       throw error;
     }
-  };
+  }
+  async function readIndex(number, signal) {
+    if (!initial.gallery) throw new Error('未找到画廊目录链接。');
+    const url = new URL(initial.gallery);
+    url.hash = ''; url.search = '';
+    if (number) url.searchParams.set('p', number);
+    const response = await fetch(url.href, { credentials: 'same-origin', redirect: 'error', signal });
+    if (!response.ok) throw new Error('读取画廊目录失败（HTTP ' + response.status + '）。');
+    const final = new URL(response.url || url.href);
+    if (final.origin !== url.origin || final.pathname !== url.pathname) throw new Error('画廊目录发生跳转。');
+    const html = await response.text();
+    signal.throwIfAborted();
+    let max = 0;
+    // 每张图的地址都有独立令牌，只使用当前画廊实际提供的链接。
+    for (const link of galleryDocument(html).querySelectorAll('#gdt a[href]')) {
+      const page = readerPage(link.getAttribute('href'), url);
+      if (page?.gid !== initial.gid || (initial.total && page.index > initial.total)) continue;
+      links.set(page.index, page.url);
+      max = Math.max(max, page.index);
+    }
+    if (!max) throw new Error('未找到画廊目录，请检查访问权限。');
+    if (!number) perPage = max;
+  }
+  async function locate(index, signal) {
+    if (!links.has(index) && !perPage) await readIndex(0, signal);
+    if (!links.has(index) && index > perPage) await readIndex(Math.floor((index - 1) / perPage), signal);
+    if (!links.has(index)) throw new Error('目录中没有第 ' + index + ' 张。');
+    return readPage(links.get(index), index, signal);
+  }
+  return { readPage, locate };
 }
 function readerBounds(first, last, direction, config, total) {
   return {
@@ -90,7 +131,7 @@ function setupContinuousReader() {
   if (!readerPage(location.href) || document.getElementById('eh-continuous-reader')) return;
   if (!document.querySelector('#img')) {
     const observer = new MutationObserver(() => {
-      if (document.querySelector('#img')) { observer.disconnect(); clearTimeout(timeout); setupContinuousReader(); }
+      if (document?.querySelector('#img')) { observer.disconnect(); clearTimeout(timeout); setupContinuousReader(); }
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
     const timeout = setTimeout(() => observer.disconnect(), 10000);
@@ -130,6 +171,11 @@ function setupContinuousReader() {
         <div class="reader-heading">
           <a id="reader-gallery">‹ 画廊</a>
           <h1>连续阅读</h1><span id="reader-progress" role="status"></span>
+          <form class="reader-jump" novalidate>
+            <input id="reader-jump-page" type="text" inputmode="numeric" autocomplete="off" placeholder="页码" aria-label="跳转至第几页" aria-describedby="reader-jump-status">
+            <button id="reader-jump" type="submit">跳转</button>
+            <span id="reader-jump-status" role="status"></span>
+          </form>
           <button id="reader-download" type="button" title="整本阅读图打包为 ZIP，会消耗浏览配额">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
             <span>下载画廊</span>
@@ -198,34 +244,50 @@ function setupContinuousReader() {
     let bounds = readerBounds(initial.index, initial.index, direction, config, total);
     let windowIndices = readerWindow(initial.index, initial.index, direction, config, total);
     const records = new Map(), tasks = new Map();
-    const readPage = createReaderPageLoader(initial);
+    const { readPage, locate } = createReaderPageLoader(initial);
     const stopDownload = setupReaderDownload($, initial, readPage);
     let viewAnchor = null, viewWidth = scroll.clientWidth, viewCenter = 0.5;
-    function ordered() { return [...records.values()].sort((a, b) => a.index - b.index); }
     function inside(index) { return windowIndices.has(index); }
+    function windowRecords() { return Array.from(windowIndices, index => records.get(index)).filter(Boolean); }
+    // 已挂载的占位始终按页码连续排列，滚动时不必测量全部历史页。
+    function firstInView(top) {
+      const items = list.children;
+      let low = 0, high = items.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (items[mid].getBoundingClientRect().bottom <= top + 1) low = mid + 1;
+        else high = mid;
+      }
+      return items[low] || list.lastElementChild;
+    }
     function visible() {
       const viewport = scroll.getBoundingClientRect();
-      const pages = ordered().filter(record => {
-        if (!record.element.isConnected) return false;
-        const rect = record.element.getBoundingClientRect();
-        return rect.bottom > viewport.top + 1 && rect.top < viewport.bottom - 1;
-      });
-      if (pages.length) return { first: pages[0].index, last: pages.at(-1).index };
-      // A resize or an exceptionally long gap can temporarily leave no page intersecting.
-      const nearest = ordered().reduce((best, record) => {
-        if (!record.element.isConnected) return best;
-        const distance = Math.abs(record.element.getBoundingClientRect().top - viewport.top);
-        return !best || distance < best.distance ? { index: record.index, distance } : best;
-      }, null);
-      return { first: nearest?.index || initial.index, last: nearest?.index || initial.index };
+      const first = firstInView(viewport.top);
+      let last = first;
+      while (last.nextElementSibling && last.nextElementSibling.getBoundingClientRect().top < viewport.bottom - 1) {
+        last = last.nextElementSibling;
+      }
+      return { first: Number(first.dataset.page), last: Number(last.dataset.page) };
+    }
+    function updateImageVisibility(pages, range) {
+      // 在现有缓存内让上下各一张提前参与绘制，避免翻页时等下一帧才显示。
+      for (const record of pages) {
+        record.element.toggleAttribute('data-offscreen', record.index < range.first - 1 || record.index > range.last + 1);
+      }
+    }
+    function alignToPage(record) {
+      scroll.scrollTop += record.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      lastTop = scroll.scrollTop; direction = 1;
+      // 循环或跳页可能跨过相邻图片，立即显示已经缓存的目标区域。
+      updateImageVisibility(windowRecords(), visible());
+      schedule();
     }
     function preservePosition(change) {
-      const viewport = scroll.getBoundingClientRect();
-      const anchor = ordered().find(record => record.element.isConnected && record.element.getBoundingClientRect().bottom > viewport.top + 1);
-      const before = anchor?.element.getBoundingClientRect().top;
+      const anchor = firstInView(scroll.getBoundingClientRect().top);
+      const before = anchor?.getBoundingClientRect().top;
       change();
       updatePagePadding();
-      if (anchor) scroll.scrollTop += anchor.element.getBoundingClientRect().top - before;
+      if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - before;
       lastTop = scroll.scrollTop;
     }
     function layout(record) {
@@ -238,7 +300,8 @@ function setupContinuousReader() {
     function updatePagePadding() {
       const last = list.lastElementChild;
       // A short final image still needs enough scroll range to align its top.
-      const padding = config.autoMode === 'page' && last ? Math.max(8, scroll.clientHeight - last.getBoundingClientRect().height) : 8;
+      const alignTop = !autoRunning || config.autoMode === 'page';
+      const padding = alignTop && last ? Math.max(8, scroll.clientHeight - last.getBoundingClientRect().height) : 8;
       list.style.paddingBottom = padding + 'px';
     }
     function add(index, url, info = null) {
@@ -259,19 +322,30 @@ function setupContinuousReader() {
       return record;
     }
     function mount(record) {
-      const mounted = ordered().filter(other => other.element.isConnected);
-      const preceding = mounted.findLast(other => other.index < record.index), following = mounted.find(other => other.index > record.index);
       // Separately cached ranges must not collapse an undiscovered gap in the reading flow.
-      if ((preceding && preceding.index !== record.index - 1) || (following && following.index !== record.index + 1)) return;
-      preservePosition(() => list.insertBefore(record.element, following?.element || null));
+      const first = list.firstElementChild, last = list.lastElementChild;
+      const prepend = first && Number(first.dataset.page) === record.index + 1;
+      if (!prepend && last && Number(last.dataset.page) !== record.index - 1) return;
+      preservePosition(() => list.insertBefore(record.element, prepend ? first : null));
+      // 短图可能让新挂载的缓存页也进入视口。
+      schedule();
     }
-    function neighbors() {
-      if (inside(1) && firstUrl) add(1, firstUrl);
-      for (const record of ordered()) {
-        if (!record.info) continue;
-        for (const [index, url] of [[record.index - 1, record.info.prev], [record.index + 1, record.info.next]]) {
-          if (url && inside(index)) add(index, url);
+    function neighbors(range) {
+      function extend(start, end, step) {
+        for (let i = start; step > 0 ? i < end : i > end; i += step) {
+          const index = i + step;
+          const url = records.get(index)?.url || records.get(i)?.info?.[step < 0 ? 'prev' : 'next'];
+          if (!url) break;
+          add(index, url);
         }
+      }
+      extend(range.first, bounds.first, -1);
+      extend(range.last, bounds.last, 1);
+      if (bounds.first > 1 && inside(1) && firstUrl) {
+        add(1, firstUrl);
+        let end = 1;
+        while (end + 1 < bounds.first && inside(end + 1)) end++;
+        extend(1, end, 1);
       }
     }
     function release(record) {
@@ -282,7 +356,9 @@ function setupContinuousReader() {
         } else { record.image.removeAttribute('src'); record.image.remove(); }
         record.image = null;
       }
-      if (!record.error) { record.element.dataset.state = 'idle'; record.placeholder.hidden = false; record.placeholder.textContent = '滚动到此处重新加载'; }
+      if (!record.error && record.element.dataset.state !== 'idle') {
+        record.element.dataset.state = 'idle'; record.placeholder.hidden = false; record.placeholder.textContent = '滚动到此处重新加载';
+      }
     }
     function clearRetry(record) {
       if (record.retryTimer !== null) clearTimeout(record.retryTimer);
@@ -406,18 +482,26 @@ function setupContinuousReader() {
       viewCenter = (scroll.scrollLeft + viewWidth / 2) / (scroll.scrollWidth || 1);
       // Automatic reading needs a next image even when manual preloading is disabled.
       const loadingConfig = autoRunning ? { ...config, ahead: Math.max(1, config.ahead) } : config;
+      const previous = windowIndices;
       bounds = readerBounds(range.first, range.last, direction, loadingConfig, total);
       windowIndices = readerWindow(range.first, range.last, direction, loadingConfig, total);
-      host.dataset.direction = direction > 0 ? 'down' : 'up';
-      host.dataset.first = bounds.first; host.dataset.last = bounds.last;
-      $('reader-progress').textContent = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
-      $('reader-prev').disabled = !adjacentPage(range.first, -1);
-      $('reader-next').disabled = !adjacentPage(range.first, 1);
-      neighbors();
+      const heading = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
+      if ($('reader-progress').textContent !== heading) $('reader-progress').textContent = heading;
+      const movement = direction > 0 ? 'down' : 'up';
+      if (host.dataset.direction !== movement) host.dataset.direction = movement;
+      if (Number(host.dataset.first) !== bounds.first) host.dataset.first = bounds.first;
+      if (Number(host.dataset.last) !== bounds.last) host.dataset.last = bounds.last;
+      $('reader-prev').toggleAttribute('disabled', !adjacentPage(range.first, -1));
+      $('reader-next').toggleAttribute('disabled', !adjacentPage(range.first, 1));
+      neighbors(range);
       for (const [index, task] of tasks) if (!inside(index)) { task.cancel(); tasks.delete(index); }
-      for (const record of records.values()) if (!inside(record.index)) {
+      for (const index of previous) if (!inside(index)) {
+        const record = records.get(index);
+        if (!record) continue;
         clearRetry(record); record.recoveries = 0; release(record);
       }
+      const pages = windowRecords();
+      updateImageVisibility(pages, range);
       const priority = record => {
         if (record.index >= range.first && record.index <= range.last) return -1000;
         if (record.index < bounds.first && inside(record.index)) return direction > 0 ? total - range.last + record.index : 100 + total - range.last + record.index;
@@ -425,7 +509,7 @@ function setupContinuousReader() {
           ? record.index > range.last ? record.index - range.last : 100 + range.first - record.index
           : record.index < range.first ? range.first - record.index : 100 + record.index - range.last;
       };
-      const queue = ordered().filter(record => inside(record.index) && !record.image && !record.error && record.retryTimer === null && !tasks.has(record.index)).sort((a, b) => priority(a) - priority(b));
+      const queue = pages.filter(record => !record.image && !record.error && record.retryTimer === null && !tasks.has(record.index)).sort((a, b) => priority(a) - priority(b));
       for (const record of queue) {
         if (tasks.size >= config.concurrency) break;
         if (record.info) loadImage(record); else fetchPage(record);
@@ -440,6 +524,7 @@ function setupContinuousReader() {
     function pauseAuto(message = '') {
       autoRunning = false; cancelAnimationFrame(autoFrame); autoFrame = 0;
       resetAutoClock();
+      if (active) updatePagePadding();
       $('reader-auto-toggle').textContent = '自动翻页';
       $('reader-auto-toggle').setAttribute('aria-pressed', 'false');
       if (message) $('reader-status').textContent = message;
@@ -460,16 +545,15 @@ function setupContinuousReader() {
       // Keep separately cached head images out of the scrolling tail until the wrap.
       list.replaceChildren(...prefix); updatePagePadding();
       scroll.scrollTop = 0;
-      scroll.scrollTop += first.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
-      lastTop = scroll.scrollTop; direction = 1;
-      $('reader-status').textContent = '已循环回首图。'; schedule();
+      alignToPage(first);
+      $('reader-status').textContent = '已循环回首图。';
     }
     function autoTick(timestamp) {
       autoFrame = 0;
       if (!active || !autoRunning) return;
       const elapsed = autoLast === null ? 0 : Math.min(100, timestamp - autoLast);
       autoLast = timestamp;
-      const pages = [...records.values()].filter(record => inside(record.index)).sort((a, b) => a.index - b.index), last = pages.at(-1);
+      const pages = windowRecords().filter(record => record.index >= bounds.first && record.element.isConnected), last = pages.at(-1);
       const remaining = Math.max(0, scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop);
       if (remaining <= 1 && last?.element.dataset.state === 'loaded' && !last.info.next) {
         atGalleryEnd(elapsed);
@@ -516,11 +600,67 @@ function setupContinuousReader() {
       } else { autoElapsed = 0; schedule(); }
       autoFrame = requestAnimationFrame(autoTick);
     }
-    function onManualScroll() { if (autoRunning) pauseAuto('自动翻页已暂停。'); }
+    const jumpPage = $('reader-jump-page'), jumpStatus = $('reader-jump-status');
+    let jumpController = null;
+    function cancelJump() {
+      jumpController?.abort();
+      jumpController = null;
+      if (jumpStatus.textContent) jumpStatus.textContent = '';
+    }
+    function onManualScroll() {
+      cancelJump();
+      if (autoRunning) pauseAuto('自动翻页已暂停。');
+    }
+    jumpPage.addEventListener('input', cancelJump);
+    jumpPage.form.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        cancelJump(); jumpPage.value = ''; scroll.focus({ preventScroll: true });
+      }
+      event.stopPropagation();
+    });
+    jumpPage.form.addEventListener('submit', async event => {
+      event.preventDefault();
+      cancelJump();
+      const value = jumpPage.value.trim(), index = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(index) || index < 1 || (total && index > total)) {
+        jumpStatus.textContent = total ? '请输入 1–' + total + ' 之间的整数页码。' : '请输入正整数页码。';
+        jumpPage.select(); return;
+      }
+      if (autoRunning) pauseAuto('自动翻页已暂停。');
+      const controller = jumpController = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeout)]);
+      jumpStatus.textContent = '正在定位第 ' + index + ' 张…';
+      try {
+        // 先确认目标页可读，再切换阅读位置，失败时仍可从原处继续。
+        const info = await locate(index, signal);
+        signal.throwIfAborted();
+        const target = add(index, info.url, info);
+        if (!target.info || target.error) {
+          clearRetry(target);
+          target.error = false; target.retryError = null; target.recoveries = 0;
+          target.info = info; target.reloadUrl = info.reloadUrl; target.refresh = false;
+          layout(target);
+        }
+        if (info.total) total = info.total;
+        if (info.first) firstUrl = info.first;
+        if (!target.element.isConnected) list.replaceChildren(target.element);
+        updatePagePadding();
+        alignToPage(target);
+        jumpPage.value = ''; jumpStatus.textContent = '';
+        scroll.focus({ preventScroll: true });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        jumpStatus.textContent = signal.aborted ? '定位超时，请重试。' : '跳转失败，' + error.message;
+        jumpPage.select();
+      } finally {
+        if (jumpController === controller) jumpController = null;
+      }
+    });
     function onVisibility() { if (document.hidden && autoRunning) pauseAuto('页面已隐藏，自动翻页已暂停。'); }
     $('reader-auto-toggle').addEventListener('click', () => {
+      cancelJump();
       if (autoRunning) { pauseAuto(); return; }
-      autoRunning = true; direction = 1; resetAutoClock();
+      autoRunning = true; direction = 1; resetAutoClock(); updatePagePadding();
       $('reader-auto-toggle').textContent = '暂停翻页';
       $('reader-auto-toggle').setAttribute('aria-pressed', 'true');
       $('reader-status').textContent = '自动翻页已开始。';
@@ -654,6 +794,7 @@ function setupContinuousReader() {
     stop = () => {
       if (!active) return;
       restoring = true; active = false; cancelAnimationFrame(frame);
+      cancelJump();
       stopDownload();
       pauseAuto();
       for (const task of tasks.values()) task.cancel();

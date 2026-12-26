@@ -271,6 +271,116 @@ test('reader page controls navigate with preloading turned off and respect galle
   } finally { app.close(); }
 });
 
+function jump(app, value) {
+  app.root.getElementById('reader-jump-page').value = String(value);
+  app.root.getElementById('reader-jump').click();
+}
+
+test('page jumps validate input, cache gallery links and rebuild the window without fetching skipped images', async () => {
+  const directories = [];
+  const app = open(6, { reader: { ahead: 1, behind: 1 } }, null, w => {
+    const fetch = w.fetch;
+    w.fetch = async (url, options) => {
+      if (!url.includes('/g/')) return fetch(url, options);
+      const number = Number(new URL(url).searchParams.get('p'));
+      directories.push(number);
+      const links = Array.from({ length: 5 }, (_, i) => '<a href="' + urlFor(number * 5 + i + 1) + '">link</a>');
+      return { ok: true, url, text: async () => '<div id="gdt">' + links.join('') +
+        '<a href="/s/other/999-17">Other gallery</a><a href="https://example.org/s/other/123-17">Off site</a></div>' };
+    };
+  });
+  const atPage = index => app.root.getElementById('reader-progress').textContent === '第 ' + index + ' 张 / 20';
+  try {
+    await until(() => app.root.querySelectorAll('[data-state="loaded"]').length === 3);
+    for (const value of ['', 0, -1, 1.5, '1e1', 21]) {
+      jump(app, value);
+      assert.match(app.root.getElementById('reader-jump-status').textContent, /整数/);
+      assert.ok(atPage(6));
+    }
+    assert.deepEqual(directories, []);
+    app.root.getElementById('reader-auto-toggle').click();
+    jump(app, 17);
+    await until(() => atPage(17) && app.root.querySelectorAll('[data-state="loaded"]').length === 3);
+    assert.equal(app.root.getElementById('reader-auto-toggle').getAttribute('aria-pressed'), 'false');
+    assert.deepEqual([...app.root.querySelectorAll('figure')].map(node => Number(node.dataset.page)), [16, 17, 18]);
+    assert.deepEqual(directories, [0, 3]);
+    assert.equal(app.requests.find(r => r.index === 17).url, urlFor(17));
+    assert.deepEqual(app.requests.map(r => r.index).sort((a, b) => a - b), [5, 7, 16, 17, 18]);
+    jump(app, 20); await until(() => atPage(20));
+    assert.deepEqual(directories, [0, 3]);
+    assert.equal(app.root.getElementById('reader-next').disabled, true);
+    jump(app, 6);
+    await until(() => atPage(6) && app.root.querySelectorAll('[data-state="loaded"]').length === 3);
+    assert.equal(app.requests.filter(r => r.index === 7).length, 1);
+    assert.equal(app.window.location.href, urlFor(6));
+    app.root.getElementById('reader-close').click();
+    assert.equal(app.window.document.getElementById('img').src, 'https://images.example/6.jpg');
+  } finally { app.close(); }
+});
+
+test('a failed or superseded jump cannot move the reader or overwrite a newer jump', async () => {
+  let finish, signal;
+  const app = open(6, { reader: { ahead: 0, behind: 0 } }, null, w => {
+    const fetch = w.fetch;
+    w.fetch = (url, options) => {
+      if (!url.includes('/g/')) return fetch(url, options);
+      if (!signal) {
+        signal = options.signal;
+        return new Promise(resolve => { finish = () => resolve({ ok: true, url, text: async () =>
+          '<div id="gdt"><a href="' + urlFor(15) + '">15</a></div>' }); });
+      }
+      return Promise.resolve({ ok: false, status: 503 });
+    };
+  });
+  try {
+    const status = app.root.getElementById('reader-jump-status'), progress = app.root.getElementById('reader-progress');
+    await until(() => app.root.querySelector('[data-state="loaded"]'));
+    jump(app, 15);
+    jump(app, 1);
+    assert.equal(signal.aborted, true);
+    await until(() => progress.textContent === '第 1 张 / 20');
+    finish(); await new Promise(resolve => setTimeout(resolve, 40));
+    assert.equal(status.textContent, '');
+    assert.deepEqual(app.requests.map(r => r.index), [1]);
+    jump(app, 15);
+    await until(() => status.textContent.includes('503'));
+    assert.equal(progress.textContent, '第 1 张 / 20');
+    assert.ok(app.root.querySelector('[data-page="1"] img'));
+  } finally { app.close(); }
+});
+
+test('jumping to a failed prefetch retries it and clears the old error', async () => {
+  const app = open(6, { reader: { ahead: 1, behind: 0, imageRetries: 0 } }, { index: 7, count: 1 });
+  try {
+    await until(() => app.root.querySelector('[data-page="7"][data-state="error"]'));
+    jump(app, 7);
+    await until(() => app.root.querySelector('[data-page="7"][data-state="loaded"]'));
+    assert.equal(app.requests.filter(r => r.index === 7).length, 2);
+  } finally { app.close(); }
+});
+
+test('scrolling reuses preloaded images and leaves released placeholders untouched', async () => {
+  const app = open(1, { reader: { ahead: 2, behind: 0 } });
+  try {
+    await until(() => app.root.querySelectorAll('[data-state="loaded"]').length === 3);
+    const first = app.root.querySelector('[data-page="1"]'), second = app.root.querySelector('[data-page="2"]');
+    const third = app.root.querySelector('[data-page="3"]');
+    const image = third.querySelector('img');
+    assert.equal(second.hasAttribute('data-offscreen'), false, 'The next image is ready before scrolling');
+    assert.ok(third.hasAttribute('data-offscreen'));
+    app.scroll.scrollTop = 808; app.scroll.dispatchEvent(new app.window.Event('scroll'));
+    await until(() => app.root.querySelector('[data-page="4"][data-state="loaded"]'));
+    assert.equal(second.hasAttribute('data-offscreen'), false);
+    assert.equal(third.hasAttribute('data-offscreen'), false);
+    assert.equal(third.querySelector('img'), image);
+    assert.equal(first.querySelector('img'), null);
+    const text = first.querySelector('.placeholder').firstChild;
+    app.scroll.scrollTop += 10; app.scroll.dispatchEvent(new app.window.Event('scroll'));
+    await new Promise(resolve => app.window.requestAnimationFrame(resolve));
+    assert.equal(first.querySelector('.placeholder').firstChild, text);
+  } finally { app.close(); }
+});
+
 test('the initial loaded or pending image is reused without cancelling or restarting its request', async () => {
   for (const pending of [false,true]) {
     const app=open(1,{reader:{ahead:0,behind:0}},null,window=>{

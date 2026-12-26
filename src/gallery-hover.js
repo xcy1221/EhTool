@@ -1,21 +1,62 @@
-function parseGalleryTags(doc) {
-  const list = doc.getElementById('taglist');
-  if (!list) throw new Error('未找到画廊标签，请检查登录状态或访问权限。');
+function collectGalleryTags(list) {
   const tags = new Map();
   for (const node of list.querySelectorAll('[id^="td_"], [id^="ta_"], .gt, .gtl, .gtw')) {
     const anchor = node.matches('a') ? node : node.querySelector('a');
     let key = (node.id || anchor?.id || '').replace(/^(?:td|ta)_/, '');
     if (!key.includes(':') && anchor?.getAttribute('href')) {
-      try { key = decodeURIComponent(new URL(anchor.getAttribute('href'), location.origin).pathname.match(/^\/tag\/(.+)$/)?.[1] || ''); } catch { /* Use the row namespace below. */ }
+      try { key = decodeURIComponent(new URL(anchor.getAttribute('href'), location.origin).pathname.match(/^\/tag\/(.+)$/)?.[1] || ''); } catch { /* Fall back to the title or row namespace. */ }
     }
-    const row = node.closest('tr');
-    const namespace = row?.querySelector('.tc, td')?.textContent.trim().replace(/:$/, '').toLowerCase();
-    if (!key.includes(':')) key = `${namespace}:${node.textContent.trim()}`;
+    if (!key.includes(':') && node.title?.includes(':')) key = node.title;
+    if (!key.includes(':')) {
+      const namespace = node.closest('tr')?.querySelector('.tc, td')?.textContent.trim().replace(/:$/, '').toLowerCase();
+      key = `${namespace}:${node.textContent.trim()}`;
+    }
     const split = key.indexOf(':');
     const tag = normalizeTag({ namespace: key.slice(0, split), tag: key.slice(split + 1).replace(/_/g, ' ') });
     if (tag) tags.set(tagKey(tag), tag);
   }
-  return { title: (doc.getElementById('gn') || doc.getElementById('gj'))?.textContent.trim() || '画廊标签', tags: [...tags.values()] };
+  return [...tags.values()];
+}
+
+function galleryDocument(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  return template.content;
+}
+
+async function readGalleryDocument(response, signal, onTags) {
+  if (!response.body?.getReader || typeof TextDecoder === 'undefined') {
+    return galleryDocument(await response.text());
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let html = '', doc = null, tagsReady = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      const chunk = decoder.decode(value, { stream: !done });
+      if (chunk) { html += chunk; doc = null; }
+      if (done) return doc || galleryDocument(html);
+      if (tagsReady || !chunk.includes('>') || !html.includes('taglist')) continue;
+
+      // 在最后一个完整的结束标签后插入标记，避开分块末尾尚未闭合的脚本。
+      // 解析器会自动补齐未闭合的元素，标记在标签区外才说明标签区已读完。
+      const closing = html.lastIndexOf('</', html.lastIndexOf('>'));
+      const end = html.indexOf('>', closing) + 1;
+      if (closing < 0 || end <= html.length - chunk.length) continue;
+      const prefix = galleryDocument(html.slice(0, end) + '<template id="eh-hover-end"></template>');
+      const list = prefix.getElementById('taglist');
+      const marker = prefix.getElementById('eh-hover-end');
+      if (list && marker && !list.contains(marker)) {
+        tagsReady = true;
+        onTags(prefix);
+        if (end === html.length) doc = prefix;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function galleryThumbnailUrl(value, base) {
@@ -93,11 +134,17 @@ function setupGalleryHover(toolRoot, displayName) {
       <div class="gallery-heading"><span class="eyebrow">画廊预览</span><h2 id="hover-title"></h2></div>
       <button type="button" id="hover-close" aria-label="关闭画廊预览">×</button>
     </header>
-    <div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>`;
+    <div id="hover-content">
+      <div id="hover-tags" role="status" aria-live="polite">
+        <div id="hover-groups"></div>
+        <div id="hover-status"></div>
+      </div>
+    </div>`;
   root.append(panel);
   const title = root.getElementById('hover-title');
   const content = root.getElementById('hover-content');
-  const tagList = root.getElementById('hover-tags');
+  const tagList = root.getElementById('hover-groups');
+  const status = root.getElementById('hover-status');
   function syncTheme() { host.dataset.theme = toolRoot.host.dataset.theme || readUI().theme; }
   syncTheme();
   const themeObserver = new MutationObserver(syncTheme);
@@ -113,7 +160,6 @@ function setupGalleryHover(toolRoot, displayName) {
     title.textContent = text;
     title.title = text;
   }
-  function message(text) { tagList.textContent = text; }
   function renderTags(info) {
     const list = document.createElement('dl');
     list.className = 'gallery-tags';
@@ -129,7 +175,8 @@ function setupGalleryHover(toolRoot, displayName) {
       list.append(heading, chips);
     }
     if (list.childElementCount) tagList.replaceChildren(list);
-    else message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停预览”中勾选。');
+    else if (!config.groups.length) tagList.textContent = '未选择标签组，请在“设置 → 悬停预览”中勾选。';
+    else tagList.textContent = info.partial ? '' : '该画廊没有所选组的标签。';
   }
   function render(info) {
     setTitle(info.title);
@@ -204,7 +251,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (preview.timer === null) startThumbnails(preview);
   }
   function hide() {
-    host.hidden = true;
+    host.hidden = true; current = null;
     if (!thumbnailPreview) return;
     clearTimeout(thumbnailPreview.timer);
     thumbnailPreview.element.remove();
@@ -231,32 +278,49 @@ function setupGalleryHover(toolRoot, displayName) {
   }
   async function show(gallery, ticket) {
     if (ticket !== revision || !gallery.element.isConnected) return;
-    place(); host.hidden = false; current = null;
+    place(); host.hidden = false;
     content.scrollTop = 0;
-    setTitle(gallery.title);
+    status.textContent = '';
     if (cache.has(gallery.url)) {
       current = cache.get(gallery.url); cache.delete(gallery.url); cache.set(gallery.url, current); render(current); return;
     }
-    message('正在读取画廊预览…');
-    const task = { controller: new AbortController(), timeout: null, timedOut: false };
+    current = { title: gallery.title, tags: collectGalleryTags(gallery.element), thumbnails: [], partial: true };
+    render(current);
+    status.textContent = tagList.childElementCount ? '正在补全标签和缩略图…' : '正在读取画廊详情…';
+    const task = { gallery, controller: new AbortController(), timeout: null, timedOut: false };
     request = task;
     task.timeout = setTimeout(() => { task.timedOut = true; task.controller.abort(); }, 15000);
+    const { signal } = task.controller;
+    function showTags(doc) {
+      const list = doc.getElementById('taglist');
+      if (!list) throw new Error('未找到画廊标签，请检查登录状态或访问权限。');
+      const title = (doc.getElementById('gn') || doc.getElementById('gj'))?.textContent.trim() || gallery.title;
+      current = { title, tags: collectGalleryTags(list), thumbnails: [] };
+      render(current);
+      status.textContent = '正在读取缩略图…';
+    }
     try {
-      const response = await fetch(gallery.url, { credentials: 'same-origin', signal: task.controller.signal });
+      const response = await fetch(gallery.url, { credentials: 'same-origin', signal });
+      signal.throwIfAborted();
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const finalUrl = new URL(response.url || gallery.url);
       if (finalUrl.origin !== location.origin || finalUrl.pathname.replace(/\/?$/, '/') !== new URL(gallery.url).pathname) throw new Error('画廊发生跳转，请打开详情页检查。');
-      const html = await response.text();
-      if (ticket !== revision) return;
-      const template = document.createElement('template');
-      template.innerHTML = html;
-      const info = parseGalleryTags(template.content);
-      info.thumbnails = parseGalleryThumbnails(template.content, finalUrl);
-      cache.set(gallery.url, info);
+      const doc = await readGalleryDocument(response, signal, showTags);
+      signal.throwIfAborted();
+      clearTimeout(task.timeout);
+      if (current.partial) showTags(doc);
+      // 即使整页一次返回，也先给浏览器机会绘制标签，再解析缩略图。
+      if (typeof requestAnimationFrame === 'function' && !document.hidden) {
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        if (ticket !== revision) return;
+      }
+      current.thumbnails = parseGalleryThumbnails(doc, finalUrl);
+      status.textContent = '';
+      renderThumbnails(current.thumbnails);
+      cache.set(gallery.url, current);
       if (cache.size > 50) cache.delete(cache.keys().next().value);
-      current = info; render(info);
     } catch (error) {
-      if (ticket === revision) message(task.timedOut ? '读取超时，移开后重新悬停可重试。' : '预览读取失败：' + error.message + ' 移开后重新悬停可重试。');
+      if (ticket === revision) status.textContent = task.timedOut ? '读取超时，移开后重新悬停可重试。' : '预览读取失败：' + error.message + ' 移开后重新悬停可重试。';
     } finally {
       clearTimeout(task.timeout);
       if (request === task) request = null;
@@ -266,6 +330,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!config.enabled) return;
     const next = galleryAt(event.target);
     if (next?.element === hovered?.element && next?.url === hovered?.url) return;
+    if (next && request?.gallery.url === next.url) { hovered = next; return; }
     cancel(); hovered = next;
     if (!next) return;
     hide();
@@ -276,14 +341,16 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!hovered || !hovered.element.contains(event.target)) return;
     const next = galleryAt(event.relatedTarget);
     if (next?.element === hovered.element && next.url === hovered.url) return;
-    cancel(); hovered = null;
+    if (!current || (current.partial && !tagList.childElementCount)) cancel();
+    hovered = null;
   }
   root.getElementById('hover-close').addEventListener('click', () => { cancel(); hide(); });
   document.addEventListener('mouseover', enter);
   document.addEventListener('mouseout', leave);
   window.addEventListener('resize', place);
   const listObserver = new MutationObserver(() => {
-    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; hide(); }
+    const gallery = hovered || request?.gallery;
+    if (gallery && !gallery.element.isConnected) { cancel(); hovered = null; hide(); }
   });
   listObserver.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('pagehide', event => {

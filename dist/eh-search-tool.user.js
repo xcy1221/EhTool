@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         eh工具
 // @namespace    https://github.com/xcy1221/EhTool
-// @version      0.5.14
+// @version      0.5.17
 // @description  左侧浮动eh工具：标签组合与搜索、画廊悬停标签、评论区收起、明暗配色、连续阅读与阅读图下载
 // @match        https://e-hentai.org/*
 // @match        https://exhentai.org/*
@@ -276,24 +276,65 @@ function setupGalleryLinks() {
   } };
 }
 
-function parseGalleryTags(doc) {
-  const list = doc.getElementById('taglist');
-  if (!list) throw new Error('未找到画廊标签，请检查登录状态或访问权限。');
+function collectGalleryTags(list) {
   const tags = new Map();
   for (const node of list.querySelectorAll('[id^="td_"], [id^="ta_"], .gt, .gtl, .gtw')) {
     const anchor = node.matches('a') ? node : node.querySelector('a');
     let key = (node.id || anchor?.id || '').replace(/^(?:td|ta)_/, '');
     if (!key.includes(':') && anchor?.getAttribute('href')) {
-      try { key = decodeURIComponent(new URL(anchor.getAttribute('href'), location.origin).pathname.match(/^\/tag\/(.+)$/)?.[1] || ''); } catch { /* Use the row namespace below. */ }
+      try { key = decodeURIComponent(new URL(anchor.getAttribute('href'), location.origin).pathname.match(/^\/tag\/(.+)$/)?.[1] || ''); } catch { /* Fall back to the title or row namespace. */ }
     }
-    const row = node.closest('tr');
-    const namespace = row?.querySelector('.tc, td')?.textContent.trim().replace(/:$/, '').toLowerCase();
-    if (!key.includes(':')) key = `${namespace}:${node.textContent.trim()}`;
+    if (!key.includes(':') && node.title?.includes(':')) key = node.title;
+    if (!key.includes(':')) {
+      const namespace = node.closest('tr')?.querySelector('.tc, td')?.textContent.trim().replace(/:$/, '').toLowerCase();
+      key = `${namespace}:${node.textContent.trim()}`;
+    }
     const split = key.indexOf(':');
     const tag = normalizeTag({ namespace: key.slice(0, split), tag: key.slice(split + 1).replace(/_/g, ' ') });
     if (tag) tags.set(tagKey(tag), tag);
   }
-  return { title: (doc.getElementById('gn') || doc.getElementById('gj'))?.textContent.trim() || '画廊标签', tags: [...tags.values()] };
+  return [...tags.values()];
+}
+
+function galleryDocument(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  return template.content;
+}
+
+async function readGalleryDocument(response, signal, onTags) {
+  if (!response.body?.getReader || typeof TextDecoder === 'undefined') {
+    return galleryDocument(await response.text());
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let html = '', doc = null, tagsReady = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      const chunk = decoder.decode(value, { stream: !done });
+      if (chunk) { html += chunk; doc = null; }
+      if (done) return doc || galleryDocument(html);
+      if (tagsReady || !chunk.includes('>') || !html.includes('taglist')) continue;
+
+      // 在最后一个完整的结束标签后插入标记，避开分块末尾尚未闭合的脚本。
+      // 解析器会自动补齐未闭合的元素，标记在标签区外才说明标签区已读完。
+      const closing = html.lastIndexOf('</', html.lastIndexOf('>'));
+      const end = html.indexOf('>', closing) + 1;
+      if (closing < 0 || end <= html.length - chunk.length) continue;
+      const prefix = galleryDocument(html.slice(0, end) + '<template id="eh-hover-end"></template>');
+      const list = prefix.getElementById('taglist');
+      const marker = prefix.getElementById('eh-hover-end');
+      if (list && marker && !list.contains(marker)) {
+        tagsReady = true;
+        onTags(prefix);
+        if (end === html.length) doc = prefix;
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 function galleryThumbnailUrl(value, base) {
@@ -371,11 +412,17 @@ function setupGalleryHover(toolRoot, displayName) {
       <div class="gallery-heading"><span class="eyebrow">画廊预览</span><h2 id="hover-title"></h2></div>
       <button type="button" id="hover-close" aria-label="关闭画廊预览">×</button>
     </header>
-    <div id="hover-content"><div id="hover-tags" role="status" aria-live="polite"></div></div>`;
+    <div id="hover-content">
+      <div id="hover-tags" role="status" aria-live="polite">
+        <div id="hover-groups"></div>
+        <div id="hover-status"></div>
+      </div>
+    </div>`;
   root.append(panel);
   const title = root.getElementById('hover-title');
   const content = root.getElementById('hover-content');
-  const tagList = root.getElementById('hover-tags');
+  const tagList = root.getElementById('hover-groups');
+  const status = root.getElementById('hover-status');
   function syncTheme() { host.dataset.theme = toolRoot.host.dataset.theme || readUI().theme; }
   syncTheme();
   const themeObserver = new MutationObserver(syncTheme);
@@ -391,7 +438,6 @@ function setupGalleryHover(toolRoot, displayName) {
     title.textContent = text;
     title.title = text;
   }
-  function message(text) { tagList.textContent = text; }
   function renderTags(info) {
     const list = document.createElement('dl');
     list.className = 'gallery-tags';
@@ -407,7 +453,8 @@ function setupGalleryHover(toolRoot, displayName) {
       list.append(heading, chips);
     }
     if (list.childElementCount) tagList.replaceChildren(list);
-    else message(config.groups.length ? '该画廊没有所选组的标签。' : '未选择标签组，请在“设置 → 悬停预览”中勾选。');
+    else if (!config.groups.length) tagList.textContent = '未选择标签组，请在“设置 → 悬停预览”中勾选。';
+    else tagList.textContent = info.partial ? '' : '该画廊没有所选组的标签。';
   }
   function render(info) {
     setTitle(info.title);
@@ -482,7 +529,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (preview.timer === null) startThumbnails(preview);
   }
   function hide() {
-    host.hidden = true;
+    host.hidden = true; current = null;
     if (!thumbnailPreview) return;
     clearTimeout(thumbnailPreview.timer);
     thumbnailPreview.element.remove();
@@ -509,32 +556,49 @@ function setupGalleryHover(toolRoot, displayName) {
   }
   async function show(gallery, ticket) {
     if (ticket !== revision || !gallery.element.isConnected) return;
-    place(); host.hidden = false; current = null;
+    place(); host.hidden = false;
     content.scrollTop = 0;
-    setTitle(gallery.title);
+    status.textContent = '';
     if (cache.has(gallery.url)) {
       current = cache.get(gallery.url); cache.delete(gallery.url); cache.set(gallery.url, current); render(current); return;
     }
-    message('正在读取画廊预览…');
-    const task = { controller: new AbortController(), timeout: null, timedOut: false };
+    current = { title: gallery.title, tags: collectGalleryTags(gallery.element), thumbnails: [], partial: true };
+    render(current);
+    status.textContent = tagList.childElementCount ? '正在补全标签和缩略图…' : '正在读取画廊详情…';
+    const task = { gallery, controller: new AbortController(), timeout: null, timedOut: false };
     request = task;
     task.timeout = setTimeout(() => { task.timedOut = true; task.controller.abort(); }, 15000);
+    const { signal } = task.controller;
+    function showTags(doc) {
+      const list = doc.getElementById('taglist');
+      if (!list) throw new Error('未找到画廊标签，请检查登录状态或访问权限。');
+      const title = (doc.getElementById('gn') || doc.getElementById('gj'))?.textContent.trim() || gallery.title;
+      current = { title, tags: collectGalleryTags(list), thumbnails: [] };
+      render(current);
+      status.textContent = '正在读取缩略图…';
+    }
     try {
-      const response = await fetch(gallery.url, { credentials: 'same-origin', signal: task.controller.signal });
+      const response = await fetch(gallery.url, { credentials: 'same-origin', signal });
+      signal.throwIfAborted();
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const finalUrl = new URL(response.url || gallery.url);
       if (finalUrl.origin !== location.origin || finalUrl.pathname.replace(/\/?$/, '/') !== new URL(gallery.url).pathname) throw new Error('画廊发生跳转，请打开详情页检查。');
-      const html = await response.text();
-      if (ticket !== revision) return;
-      const template = document.createElement('template');
-      template.innerHTML = html;
-      const info = parseGalleryTags(template.content);
-      info.thumbnails = parseGalleryThumbnails(template.content, finalUrl);
-      cache.set(gallery.url, info);
+      const doc = await readGalleryDocument(response, signal, showTags);
+      signal.throwIfAborted();
+      clearTimeout(task.timeout);
+      if (current.partial) showTags(doc);
+      // 即使整页一次返回，也先给浏览器机会绘制标签，再解析缩略图。
+      if (typeof requestAnimationFrame === 'function' && !document.hidden) {
+        await new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+        if (ticket !== revision) return;
+      }
+      current.thumbnails = parseGalleryThumbnails(doc, finalUrl);
+      status.textContent = '';
+      renderThumbnails(current.thumbnails);
+      cache.set(gallery.url, current);
       if (cache.size > 50) cache.delete(cache.keys().next().value);
-      current = info; render(info);
     } catch (error) {
-      if (ticket === revision) message(task.timedOut ? '读取超时，移开后重新悬停可重试。' : '预览读取失败：' + error.message + ' 移开后重新悬停可重试。');
+      if (ticket === revision) status.textContent = task.timedOut ? '读取超时，移开后重新悬停可重试。' : '预览读取失败：' + error.message + ' 移开后重新悬停可重试。';
     } finally {
       clearTimeout(task.timeout);
       if (request === task) request = null;
@@ -544,6 +608,7 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!config.enabled) return;
     const next = galleryAt(event.target);
     if (next?.element === hovered?.element && next?.url === hovered?.url) return;
+    if (next && request?.gallery.url === next.url) { hovered = next; return; }
     cancel(); hovered = next;
     if (!next) return;
     hide();
@@ -554,14 +619,16 @@ function setupGalleryHover(toolRoot, displayName) {
     if (!hovered || !hovered.element.contains(event.target)) return;
     const next = galleryAt(event.relatedTarget);
     if (next?.element === hovered.element && next.url === hovered.url) return;
-    cancel(); hovered = null;
+    if (!current || (current.partial && !tagList.childElementCount)) cancel();
+    hovered = null;
   }
   root.getElementById('hover-close').addEventListener('click', () => { cancel(); hide(); });
   document.addEventListener('mouseover', enter);
   document.addEventListener('mouseout', leave);
   window.addEventListener('resize', place);
   const listObserver = new MutationObserver(() => {
-    if (hovered && !hovered.element.isConnected) { cancel(); hovered = null; hide(); }
+    const gallery = hovered || request?.gallery;
+    if (gallery && !gallery.element.isConnected) { cancel(); hovered = null; hide(); }
   });
   listObserver.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('pagehide', event => {
@@ -868,13 +935,23 @@ function parseReaderPage(doc, value) {
   }).find(Boolean);
   return {
     ...page, imageUrl: imageUrl.href, reloadUrl: reloadToken ? reload.href : null, prev: adjacent(-1, '#prev'), next: adjacent(1, '#next'), first: page.index === 1 ? page.url : adjacent(1 - page.index, '#first'), total, gallery,
+    last: last?.gid === page.gid && last.index === total ? last.url : null,
     width: image.naturalWidth || Number(image.getAttribute('width')) || parseFloat(image.style.width) || 0,
     height: image.naturalHeight || Number(image.getAttribute('height')) || parseFloat(image.style.height) || 0,
   };
 }
-// 两个入口共享正在读取的页面和已解析的地址。取消其中一方时，另一方仍可单独继续。
+// 阅读、跳转和下载共享正在读取的页面和已解析的地址。
 function createReaderPageLoader(initial) {
   const pages = new Map([[initial.index, initial]]);
+  const links = new Map();
+  let perPage = 0;
+  function remember(info) {
+    for (const url of [info.first, info.prev, info.url, info.next, info.last]) {
+      if (url) links.set(readerPage(url).index, url);
+    }
+    return info;
+  }
+  remember(initial);
   async function request(url, index, signal, refresh) {
     const target = readerPage(url);
     if (target?.gid !== initial.gid || target.index !== index) throw new Error('缺少同一画廊的图片页地址。');
@@ -882,9 +959,11 @@ function createReaderPageLoader(initial) {
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const page = readerPage(response.url || url);
     if (page?.gid !== initial.gid || page.index !== index) throw new Error('图片页发生跳转，请返回原页检查。');
-    return parseReaderPage(new DOMParser().parseFromString(await response.text(), 'text/html'), page.url);
+    const html = await response.text();
+    signal.throwIfAborted();
+    return remember(parseReaderPage(new DOMParser().parseFromString(html, 'text/html'), page.url));
   }
-  return async (url, index, signal, refresh = false) => {
+  async function readPage(url, index, signal, refresh = false) {
     if (!refresh && pages.has(index)) {
       try { return await pages.get(index); }
       catch (error) { if (error.name !== 'AbortError') throw error; }
@@ -897,7 +976,36 @@ function createReaderPageLoader(initial) {
       if (pages.get(index) === pending) pages.delete(index);
       throw error;
     }
-  };
+  }
+  async function readIndex(number, signal) {
+    if (!initial.gallery) throw new Error('未找到画廊目录链接。');
+    const url = new URL(initial.gallery);
+    url.hash = ''; url.search = '';
+    if (number) url.searchParams.set('p', number);
+    const response = await fetch(url.href, { credentials: 'same-origin', redirect: 'error', signal });
+    if (!response.ok) throw new Error('读取画廊目录失败（HTTP ' + response.status + '）。');
+    const final = new URL(response.url || url.href);
+    if (final.origin !== url.origin || final.pathname !== url.pathname) throw new Error('画廊目录发生跳转。');
+    const html = await response.text();
+    signal.throwIfAborted();
+    let max = 0;
+    // 每张图的地址都有独立令牌，只使用当前画廊实际提供的链接。
+    for (const link of galleryDocument(html).querySelectorAll('#gdt a[href]')) {
+      const page = readerPage(link.getAttribute('href'), url);
+      if (page?.gid !== initial.gid || (initial.total && page.index > initial.total)) continue;
+      links.set(page.index, page.url);
+      max = Math.max(max, page.index);
+    }
+    if (!max) throw new Error('未找到画廊目录，请检查访问权限。');
+    if (!number) perPage = max;
+  }
+  async function locate(index, signal) {
+    if (!links.has(index) && !perPage) await readIndex(0, signal);
+    if (!links.has(index) && index > perPage) await readIndex(Math.floor((index - 1) / perPage), signal);
+    if (!links.has(index)) throw new Error('目录中没有第 ' + index + ' 张。');
+    return readPage(links.get(index), index, signal);
+  }
+  return { readPage, locate };
 }
 function readerBounds(first, last, direction, config, total) {
   return {
@@ -917,7 +1025,7 @@ function setupContinuousReader() {
   if (!readerPage(location.href) || document.getElementById('eh-continuous-reader')) return;
   if (!document.querySelector('#img')) {
     const observer = new MutationObserver(() => {
-      if (document.querySelector('#img')) { observer.disconnect(); clearTimeout(timeout); setupContinuousReader(); }
+      if (document?.querySelector('#img')) { observer.disconnect(); clearTimeout(timeout); setupContinuousReader(); }
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });
     const timeout = setTimeout(() => observer.disconnect(), 10000);
@@ -957,6 +1065,11 @@ function setupContinuousReader() {
         <div class="reader-heading">
           <a id="reader-gallery">‹ 画廊</a>
           <h1>连续阅读</h1><span id="reader-progress" role="status"></span>
+          <form class="reader-jump" novalidate>
+            <input id="reader-jump-page" type="text" inputmode="numeric" autocomplete="off" placeholder="页码" aria-label="跳转至第几页" aria-describedby="reader-jump-status">
+            <button id="reader-jump" type="submit">跳转</button>
+            <span id="reader-jump-status" role="status"></span>
+          </form>
           <button id="reader-download" type="button" title="整本阅读图打包为 ZIP，会消耗浏览配额">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></svg>
             <span>下载画廊</span>
@@ -1025,34 +1138,50 @@ function setupContinuousReader() {
     let bounds = readerBounds(initial.index, initial.index, direction, config, total);
     let windowIndices = readerWindow(initial.index, initial.index, direction, config, total);
     const records = new Map(), tasks = new Map();
-    const readPage = createReaderPageLoader(initial);
+    const { readPage, locate } = createReaderPageLoader(initial);
     const stopDownload = setupReaderDownload($, initial, readPage);
     let viewAnchor = null, viewWidth = scroll.clientWidth, viewCenter = 0.5;
-    function ordered() { return [...records.values()].sort((a, b) => a.index - b.index); }
     function inside(index) { return windowIndices.has(index); }
+    function windowRecords() { return Array.from(windowIndices, index => records.get(index)).filter(Boolean); }
+    // 已挂载的占位始终按页码连续排列，滚动时不必测量全部历史页。
+    function firstInView(top) {
+      const items = list.children;
+      let low = 0, high = items.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (items[mid].getBoundingClientRect().bottom <= top + 1) low = mid + 1;
+        else high = mid;
+      }
+      return items[low] || list.lastElementChild;
+    }
     function visible() {
       const viewport = scroll.getBoundingClientRect();
-      const pages = ordered().filter(record => {
-        if (!record.element.isConnected) return false;
-        const rect = record.element.getBoundingClientRect();
-        return rect.bottom > viewport.top + 1 && rect.top < viewport.bottom - 1;
-      });
-      if (pages.length) return { first: pages[0].index, last: pages.at(-1).index };
-      // A resize or an exceptionally long gap can temporarily leave no page intersecting.
-      const nearest = ordered().reduce((best, record) => {
-        if (!record.element.isConnected) return best;
-        const distance = Math.abs(record.element.getBoundingClientRect().top - viewport.top);
-        return !best || distance < best.distance ? { index: record.index, distance } : best;
-      }, null);
-      return { first: nearest?.index || initial.index, last: nearest?.index || initial.index };
+      const first = firstInView(viewport.top);
+      let last = first;
+      while (last.nextElementSibling && last.nextElementSibling.getBoundingClientRect().top < viewport.bottom - 1) {
+        last = last.nextElementSibling;
+      }
+      return { first: Number(first.dataset.page), last: Number(last.dataset.page) };
+    }
+    function updateImageVisibility(pages, range) {
+      // 在现有缓存内让上下各一张提前参与绘制，避免翻页时等下一帧才显示。
+      for (const record of pages) {
+        record.element.toggleAttribute('data-offscreen', record.index < range.first - 1 || record.index > range.last + 1);
+      }
+    }
+    function alignToPage(record) {
+      scroll.scrollTop += record.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+      lastTop = scroll.scrollTop; direction = 1;
+      // 循环或跳页可能跨过相邻图片，立即显示已经缓存的目标区域。
+      updateImageVisibility(windowRecords(), visible());
+      schedule();
     }
     function preservePosition(change) {
-      const viewport = scroll.getBoundingClientRect();
-      const anchor = ordered().find(record => record.element.isConnected && record.element.getBoundingClientRect().bottom > viewport.top + 1);
-      const before = anchor?.element.getBoundingClientRect().top;
+      const anchor = firstInView(scroll.getBoundingClientRect().top);
+      const before = anchor?.getBoundingClientRect().top;
       change();
       updatePagePadding();
-      if (anchor) scroll.scrollTop += anchor.element.getBoundingClientRect().top - before;
+      if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - before;
       lastTop = scroll.scrollTop;
     }
     function layout(record) {
@@ -1065,7 +1194,8 @@ function setupContinuousReader() {
     function updatePagePadding() {
       const last = list.lastElementChild;
       // A short final image still needs enough scroll range to align its top.
-      const padding = config.autoMode === 'page' && last ? Math.max(8, scroll.clientHeight - last.getBoundingClientRect().height) : 8;
+      const alignTop = !autoRunning || config.autoMode === 'page';
+      const padding = alignTop && last ? Math.max(8, scroll.clientHeight - last.getBoundingClientRect().height) : 8;
       list.style.paddingBottom = padding + 'px';
     }
     function add(index, url, info = null) {
@@ -1086,19 +1216,30 @@ function setupContinuousReader() {
       return record;
     }
     function mount(record) {
-      const mounted = ordered().filter(other => other.element.isConnected);
-      const preceding = mounted.findLast(other => other.index < record.index), following = mounted.find(other => other.index > record.index);
       // Separately cached ranges must not collapse an undiscovered gap in the reading flow.
-      if ((preceding && preceding.index !== record.index - 1) || (following && following.index !== record.index + 1)) return;
-      preservePosition(() => list.insertBefore(record.element, following?.element || null));
+      const first = list.firstElementChild, last = list.lastElementChild;
+      const prepend = first && Number(first.dataset.page) === record.index + 1;
+      if (!prepend && last && Number(last.dataset.page) !== record.index - 1) return;
+      preservePosition(() => list.insertBefore(record.element, prepend ? first : null));
+      // 短图可能让新挂载的缓存页也进入视口。
+      schedule();
     }
-    function neighbors() {
-      if (inside(1) && firstUrl) add(1, firstUrl);
-      for (const record of ordered()) {
-        if (!record.info) continue;
-        for (const [index, url] of [[record.index - 1, record.info.prev], [record.index + 1, record.info.next]]) {
-          if (url && inside(index)) add(index, url);
+    function neighbors(range) {
+      function extend(start, end, step) {
+        for (let i = start; step > 0 ? i < end : i > end; i += step) {
+          const index = i + step;
+          const url = records.get(index)?.url || records.get(i)?.info?.[step < 0 ? 'prev' : 'next'];
+          if (!url) break;
+          add(index, url);
         }
+      }
+      extend(range.first, bounds.first, -1);
+      extend(range.last, bounds.last, 1);
+      if (bounds.first > 1 && inside(1) && firstUrl) {
+        add(1, firstUrl);
+        let end = 1;
+        while (end + 1 < bounds.first && inside(end + 1)) end++;
+        extend(1, end, 1);
       }
     }
     function release(record) {
@@ -1109,7 +1250,9 @@ function setupContinuousReader() {
         } else { record.image.removeAttribute('src'); record.image.remove(); }
         record.image = null;
       }
-      if (!record.error) { record.element.dataset.state = 'idle'; record.placeholder.hidden = false; record.placeholder.textContent = '滚动到此处重新加载'; }
+      if (!record.error && record.element.dataset.state !== 'idle') {
+        record.element.dataset.state = 'idle'; record.placeholder.hidden = false; record.placeholder.textContent = '滚动到此处重新加载';
+      }
     }
     function clearRetry(record) {
       if (record.retryTimer !== null) clearTimeout(record.retryTimer);
@@ -1233,18 +1376,26 @@ function setupContinuousReader() {
       viewCenter = (scroll.scrollLeft + viewWidth / 2) / (scroll.scrollWidth || 1);
       // Automatic reading needs a next image even when manual preloading is disabled.
       const loadingConfig = autoRunning ? { ...config, ahead: Math.max(1, config.ahead) } : config;
+      const previous = windowIndices;
       bounds = readerBounds(range.first, range.last, direction, loadingConfig, total);
       windowIndices = readerWindow(range.first, range.last, direction, loadingConfig, total);
-      host.dataset.direction = direction > 0 ? 'down' : 'up';
-      host.dataset.first = bounds.first; host.dataset.last = bounds.last;
-      $('reader-progress').textContent = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
-      $('reader-prev').disabled = !adjacentPage(range.first, -1);
-      $('reader-next').disabled = !adjacentPage(range.first, 1);
-      neighbors();
+      const heading = '第 ' + range.first + ' 张' + (total ? ' / ' + total : '');
+      if ($('reader-progress').textContent !== heading) $('reader-progress').textContent = heading;
+      const movement = direction > 0 ? 'down' : 'up';
+      if (host.dataset.direction !== movement) host.dataset.direction = movement;
+      if (Number(host.dataset.first) !== bounds.first) host.dataset.first = bounds.first;
+      if (Number(host.dataset.last) !== bounds.last) host.dataset.last = bounds.last;
+      $('reader-prev').toggleAttribute('disabled', !adjacentPage(range.first, -1));
+      $('reader-next').toggleAttribute('disabled', !adjacentPage(range.first, 1));
+      neighbors(range);
       for (const [index, task] of tasks) if (!inside(index)) { task.cancel(); tasks.delete(index); }
-      for (const record of records.values()) if (!inside(record.index)) {
+      for (const index of previous) if (!inside(index)) {
+        const record = records.get(index);
+        if (!record) continue;
         clearRetry(record); record.recoveries = 0; release(record);
       }
+      const pages = windowRecords();
+      updateImageVisibility(pages, range);
       const priority = record => {
         if (record.index >= range.first && record.index <= range.last) return -1000;
         if (record.index < bounds.first && inside(record.index)) return direction > 0 ? total - range.last + record.index : 100 + total - range.last + record.index;
@@ -1252,7 +1403,7 @@ function setupContinuousReader() {
           ? record.index > range.last ? record.index - range.last : 100 + range.first - record.index
           : record.index < range.first ? range.first - record.index : 100 + record.index - range.last;
       };
-      const queue = ordered().filter(record => inside(record.index) && !record.image && !record.error && record.retryTimer === null && !tasks.has(record.index)).sort((a, b) => priority(a) - priority(b));
+      const queue = pages.filter(record => !record.image && !record.error && record.retryTimer === null && !tasks.has(record.index)).sort((a, b) => priority(a) - priority(b));
       for (const record of queue) {
         if (tasks.size >= config.concurrency) break;
         if (record.info) loadImage(record); else fetchPage(record);
@@ -1267,6 +1418,7 @@ function setupContinuousReader() {
     function pauseAuto(message = '') {
       autoRunning = false; cancelAnimationFrame(autoFrame); autoFrame = 0;
       resetAutoClock();
+      if (active) updatePagePadding();
       $('reader-auto-toggle').textContent = '自动翻页';
       $('reader-auto-toggle').setAttribute('aria-pressed', 'false');
       if (message) $('reader-status').textContent = message;
@@ -1287,16 +1439,15 @@ function setupContinuousReader() {
       // Keep separately cached head images out of the scrolling tail until the wrap.
       list.replaceChildren(...prefix); updatePagePadding();
       scroll.scrollTop = 0;
-      scroll.scrollTop += first.element.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
-      lastTop = scroll.scrollTop; direction = 1;
-      $('reader-status').textContent = '已循环回首图。'; schedule();
+      alignToPage(first);
+      $('reader-status').textContent = '已循环回首图。';
     }
     function autoTick(timestamp) {
       autoFrame = 0;
       if (!active || !autoRunning) return;
       const elapsed = autoLast === null ? 0 : Math.min(100, timestamp - autoLast);
       autoLast = timestamp;
-      const pages = [...records.values()].filter(record => inside(record.index)).sort((a, b) => a.index - b.index), last = pages.at(-1);
+      const pages = windowRecords().filter(record => record.index >= bounds.first && record.element.isConnected), last = pages.at(-1);
       const remaining = Math.max(0, scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop);
       if (remaining <= 1 && last?.element.dataset.state === 'loaded' && !last.info.next) {
         atGalleryEnd(elapsed);
@@ -1343,11 +1494,67 @@ function setupContinuousReader() {
       } else { autoElapsed = 0; schedule(); }
       autoFrame = requestAnimationFrame(autoTick);
     }
-    function onManualScroll() { if (autoRunning) pauseAuto('自动翻页已暂停。'); }
+    const jumpPage = $('reader-jump-page'), jumpStatus = $('reader-jump-status');
+    let jumpController = null;
+    function cancelJump() {
+      jumpController?.abort();
+      jumpController = null;
+      if (jumpStatus.textContent) jumpStatus.textContent = '';
+    }
+    function onManualScroll() {
+      cancelJump();
+      if (autoRunning) pauseAuto('自动翻页已暂停。');
+    }
+    jumpPage.addEventListener('input', cancelJump);
+    jumpPage.form.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        cancelJump(); jumpPage.value = ''; scroll.focus({ preventScroll: true });
+      }
+      event.stopPropagation();
+    });
+    jumpPage.form.addEventListener('submit', async event => {
+      event.preventDefault();
+      cancelJump();
+      const value = jumpPage.value.trim(), index = Number(value);
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(index) || index < 1 || (total && index > total)) {
+        jumpStatus.textContent = total ? '请输入 1–' + total + ' 之间的整数页码。' : '请输入正整数页码。';
+        jumpPage.select(); return;
+      }
+      if (autoRunning) pauseAuto('自动翻页已暂停。');
+      const controller = jumpController = new AbortController();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.timeout)]);
+      jumpStatus.textContent = '正在定位第 ' + index + ' 张…';
+      try {
+        // 先确认目标页可读，再切换阅读位置，失败时仍可从原处继续。
+        const info = await locate(index, signal);
+        signal.throwIfAborted();
+        const target = add(index, info.url, info);
+        if (!target.info || target.error) {
+          clearRetry(target);
+          target.error = false; target.retryError = null; target.recoveries = 0;
+          target.info = info; target.reloadUrl = info.reloadUrl; target.refresh = false;
+          layout(target);
+        }
+        if (info.total) total = info.total;
+        if (info.first) firstUrl = info.first;
+        if (!target.element.isConnected) list.replaceChildren(target.element);
+        updatePagePadding();
+        alignToPage(target);
+        jumpPage.value = ''; jumpStatus.textContent = '';
+        scroll.focus({ preventScroll: true });
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        jumpStatus.textContent = signal.aborted ? '定位超时，请重试。' : '跳转失败，' + error.message;
+        jumpPage.select();
+      } finally {
+        if (jumpController === controller) jumpController = null;
+      }
+    });
     function onVisibility() { if (document.hidden && autoRunning) pauseAuto('页面已隐藏，自动翻页已暂停。'); }
     $('reader-auto-toggle').addEventListener('click', () => {
+      cancelJump();
       if (autoRunning) { pauseAuto(); return; }
-      autoRunning = true; direction = 1; resetAutoClock();
+      autoRunning = true; direction = 1; resetAutoClock(); updatePagePadding();
       $('reader-auto-toggle').textContent = '暂停翻页';
       $('reader-auto-toggle').setAttribute('aria-pressed', 'true');
       $('reader-status').textContent = '自动翻页已开始。';
@@ -1481,6 +1688,7 @@ function setupContinuousReader() {
     stop = () => {
       if (!active) return;
       restoring = true; active = false; cancelAnimationFrame(frame);
+      cancelJump();
       stopDownload();
       pauseAuto();
       for (const task of tasks.values()) task.cancel();
@@ -1561,9 +1769,9 @@ function setupGalleryComments() {
 }
 
 const STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  position: fixed;\n  left: 12px;\n  top: 72px;\n  width: 540px;\n  max-width: calc(100vw - 24px);\n  z-index: 2147482000;\n  color: var(--text);\n  font: 13px/1.55 system-ui, \"Microsoft YaHei\", \"PingFang SC\", sans-serif;\n  text-align: left;\n  pointer-events: none;\n}\n*, *::before, *::after { box-sizing: border-box; }\n[hidden] { display: none !important; }\n.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }\n#tool-panel {\n  display: flex;\n  flex-direction: column;\n  max-height: calc(100vh - 88px);\n  max-height: calc(100dvh - 88px);\n  background: var(--surface);\n  border: 1px solid var(--border);\n  border-radius: 12px;\n  box-shadow: 0 6px 16px var(--shadow);\n  overflow: hidden;\n  pointer-events: auto;\n}\nheader, .brand, .header-actions { display: flex; align-items: center; gap: 7px; }\nheader { justify-content: space-between; gap: 10px; padding: 11px 15px 8px; flex-shrink: 0; }\n.brand-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: none; }\n.brand-icon svg { display: block; width: 100%; height: 100%; }\nh2, h3, p { margin: 0; }\nh2 { font-size: 20px; font-weight: 720; letter-spacing: -.035em; }\nh3 { font-size: 14px; font-weight: 700; }\n.header-actions { flex-shrink: 0; }\n#body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }\n.tool-body { display: grid; gap: 10px; padding: 14px 15px; }\n.tool-nav { display: flex; flex: none; gap: 16px; padding: 0 15px; border-bottom: 1px solid var(--border); }\n\nbutton, input, select, textarea { color: inherit; font: inherit; min-width: 0; }\nbutton, .file-button {\n  color: var(--text);\n  background: var(--surface);\n  border: 1px solid var(--border);\n  border-radius: 8px;\n  min-height: 34px;\n  padding: 6px 11px;\n  cursor: pointer;\n  line-height: 1.35;\n}\nbutton:hover, .file-button:hover { border-color: var(--focus); background: var(--subtle); }\nbutton:disabled { opacity: .5; cursor: default; }\nbutton:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, .file-button:focus-within {\n  outline: 2px solid var(--focus);\n  outline-offset: 2px;\n}\nbutton[aria-pressed=true] { background: var(--selection); border-color: var(--selection-border); color: var(--focus); font-weight: 680; }\nbutton.quiet { background: transparent; border-color: transparent; color: var(--muted); }\nbutton.quiet:hover { background: var(--subtle); color: var(--text); }\nbutton.primary, #launcher { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 650; }\nbutton.primary:hover, #launcher:hover { background: var(--accent-hover); border-color: var(--accent-hover); }\n#launcher { pointer-events: auto; padding: 10px 12px; box-shadow: 0 4px 16px var(--shadow); }\n.tool-nav button, .tool-nav button[aria-pressed=true] {\n  border: 0;\n  border-bottom: 2px solid transparent;\n  border-radius: 0;\n  background: transparent;\n  padding: 7px 2px 9px;\n}\n.tool-nav button[aria-pressed=true] { border-bottom-color: var(--focus); }\n\nlabel { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 12px; }\ninput:not([type=checkbox]):not([type=file]), select, textarea {\n  width: 100%;\n  min-height: 37px;\n  border: 1px solid var(--border);\n  border-radius: 8px;\n  padding: 7px 9px;\n  color: var(--text);\n  background: var(--surface);\n}\ninput::placeholder { color: var(--muted); opacity: 1; }\ninput:disabled { opacity: .55; }\ninput[type=checkbox] { flex: none; margin: 0; accent-color: var(--accent); }\nfieldset { border: 0; margin: 0; padding: 0; min-width: 0; }\n.grow { flex: 1; min-width: 0; }\n.hint, .empty { color: var(--muted); font-size: 12px; }\n.hint { margin-top: 6px; }\n.empty { margin: 2px 0; }\na { color: var(--focus); font-size: 12px; overflow-wrap: anywhere; }\n.error, #status.error { color: var(--exclude); }\n\nsummary { cursor: pointer; width: fit-content; max-width: 100%; min-height: 28px; padding: 3px 0; color: var(--muted); font-weight: 600; }\n.tag-choice, .picked { position: relative; min-width: 0; }\n.tag-choice > summary, .picked > summary { min-height: 32px; color: var(--text); font-weight: 700; font-size: 14px; }\n.tabs { position: absolute; right: 0; top: 0; display: flex; gap: 4px; }\n.tabs button { min-height: 30px; padding: 4px 9px; }\n.tag-inputs, .manual, .preset-row { display: flex; gap: 8px; align-items: end; min-width: 0; }\n.tag-inputs { margin-top: 5px; }\n.tag-inputs > label:not(.grow) { width: min(32%, 134px); }\n.tag-purpose, #results, .small-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }\n.tag-purpose { margin: 8px 0; }\n.tag-purpose > span { color: var(--muted); font-size: 12px; }\n.tag-purpose button, .tag-row { min-height: 29px; padding: 4px 8px; }\n[data-add-mode=include][aria-pressed=true], .tag-row.include { color: var(--include); background: var(--include-bg); border-color: var(--include-border); }\n[data-add-mode=exclude][aria-pressed=true], .tag-row.exclude { color: var(--exclude); background: var(--exclude-bg); border-color: var(--exclude-border); }\n[data-add-mode=or][aria-pressed=true], .tag-row.or { color: var(--or); background: var(--or-bg); border-color: var(--or-border); }\n#results { align-content: flex-start; max-height: 172px; overflow-y: auto; scrollbar-width: thin; padding: 3px; margin-inline: -3px; }\n.tag-row { max-width: 100%; overflow-wrap: anywhere; font-size: 12px; }\n#more { min-height: 29px; padding: 4px 8px; margin-top: 6px; font-size: 12px; }\n.disclosure { border-bottom: 1px solid var(--border); padding-bottom: 5px; }\n.disclosure[open] > .form-grid, .disclosure[open] > .manual { margin: 5px 0 8px; }\n.tag-choice .disclosure { margin-top: 8px; border-bottom: 0; padding-bottom: 0; }\n.manual { flex-wrap: wrap; }\n.manual .grow { flex-basis: 160px; }\n\n.picked { border-block: 1px solid var(--border); padding: 6px 0 8px; }\n#selected-count { margin-left: 4px; color: var(--focus); font: 600 12px/1.35 ui-monospace, monospace; }\n#clear { position: absolute; top: 6px; right: 0; min-height: 30px; padding: 4px 9px; }\n#selected { display: grid; gap: 6px; margin-top: 2px; }\n.selected-group { border-left: 3px solid var(--include-border); background: var(--include-bg); border-radius: 6px; padding: 5px 7px; }\n.selected-group > strong { color: var(--include); font-size: 12px; }\n.selected-group.exclude { border-color: var(--exclude-border); background: var(--exclude-bg); }\n.selected-group.exclude > strong { color: var(--exclude); }\n.selected-group.or { border-color: var(--or-border); background: var(--or-bg); }\n.selected-group.or > strong { color: var(--or); }\n.chip { display: flex; align-items: center; gap: 4px; margin-top: 4px; min-width: 0; background: var(--surface); border-radius: 5px; padding: 3px 5px; }\n.selected-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }\n.chip button { min-height: 26px; padding: 3px 5px; font-size: 11px; border-color: transparent; background: transparent; flex-shrink: 0; }\n.chip .to-include { color: var(--include); }\n.chip .to-exclude { color: var(--exclude); }\n.chip .to-or { color: var(--or); }\n.query-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 12px; margin: 6px 0 4px; }\n#query { font: 12px/1.55 ui-monospace, Consolas, monospace; background: var(--subtle); resize: vertical; min-height: 52px; }\n.small-actions, .preset-row { margin-top: 7px; }\n.small-actions button, .file-button, .preset-row button { font-size: 12px; }\n.preset { display: inline-flex; max-width: 100%; margin: 7px 5px 0 0; }\n.preset button { min-height: 29px; padding: 4px 7px; font-size: 12px; overflow-wrap: anywhere; }\n\n.settings-nav { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 4px; }\n.settings-nav button { min-height: 32px; padding: 5px 8px; }\n.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 45px; padding: 5px 0; }\n.setting-row label { display: block; }\n.setting-row .hint { margin-top: 0; }\n.switch { display: block; position: relative; width: 42px; height: 24px; flex: none; border-radius: 16px; }\n.switch input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }\n.switch > span { display: block; width: 100%; height: 100%; background: var(--border); border-radius: inherit; pointer-events: none; }\n.switch > span::before { content: \"\"; display: block; width: 18px; height: 18px; background: var(--surface); border-radius: 50%; transform: translate(3px, 3px); }\n.switch input:checked + span { background: var(--accent); }\n.switch input:checked + span::before { background: var(--on-accent); transform: translate(21px, 3px); }\n.switch input:focus-visible + span { outline: 2px solid var(--focus); outline-offset: 2px; }\n.with-unit { display: flex; align-items: center; gap: 5px; max-width: 110px; color: var(--muted); }\n.setting-group { border-top: 1px solid var(--border); padding: 7px 0 8px; margin-top: 8px; }\n.setting-group legend { padding-right: 7px; font-weight: 700; }\n.setting-group:disabled { opacity: .55; }\n.form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }\n.form-grid.two, .check-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n.check-grid { display: grid; gap: 7px; }\n.check-grid label { display: flex; align-items: center; gap: 7px; min-height: 31px; padding: 5px 7px; color: var(--text); background: var(--subtle); border-radius: 6px; overflow-wrap: anywhere; }\n.file-button { position: relative; display: inline-grid; place-items: center; overflow: hidden; }\n.file-button input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; cursor: pointer; }\n\nfooter { flex-shrink: 0; background: var(--subtle); }\n#status, #limits { overflow-wrap: anywhere; font-size: 12px; padding: 7px 15px; }\n#status { color: var(--focus); }\n#status:empty, #limits:empty { padding: 0; }\n.search-actions {\n  display: grid;\n  grid-template-columns: minmax(0, 1fr) minmax(0, 1.24fr);\n  gap: 8px;\n  padding: 11px 15px;\n  border-top: 1px solid var(--border);\n}\n.search-actions button { min-height: 39px; }\n@media (max-width: 600px) {\n  :host { top: 12px; }\n  #tool-panel { max-height: calc(100vh - 24px); max-height: calc(100dvh - 24px); }\n}\n@media (max-width: 420px) {\n  header, .tool-body, .search-actions { padding-inline: 10px; }\n  .tool-nav { padding-inline: 10px; }\n  .tag-inputs > label:not(.grow) { width: 100px; }\n  .brand-icon { width: 36px; height: 36px; }\n  .form-grid { gap: 6px; }\n}\n";
-const READER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --reader-gutter:12px;\n  --reader-side:296px;\n  position:fixed;\n  inset:0;\n  z-index:2147481000;\n  display:flex;\n  flex-direction:column;\n  background:var(--stage, var(--subtle));\n  color:var(--text);\n  font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif;\n  text-align:left;\n}\n:host(.inactive) { inset:auto auto var(--reader-gutter) var(--reader-gutter); background:transparent; }\n* { box-sizing:border-box; } [hidden] { display:none !important; }\n.reader-bar {\n  position:relative;\n  z-index:2;\n  flex:none;\n  display:flex;\n  flex-wrap:wrap;\n  justify-content:space-between;\n  align-items:center;\n  gap:8px 16px;\n  margin:var(--reader-gutter) var(--reader-gutter) 0;\n  padding:8px 10px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n}\n.reader-heading, .reader-actions, .reader-pagination { display:flex; align-items:center; gap:6px; }\n.reader-heading, .reader-actions { flex-wrap:wrap; min-width:0; }\n.reader-heading h1 { margin:0; font-size:16px; font-weight:650; }\n#reader-progress { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }\n#reader-download { display:inline-flex; align-items:center; gap:5px; margin-inline-start:6px; color:var(--include); white-space:nowrap; }\n.reader-transfer { flex:1 0 100%; min-width:0; display:flex; align-items:center; gap:10px; padding-top:7px; border-top:1px solid var(--border); }\n#reader-download-status { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }\n.reader-transfer[data-error] #reader-download-status { color:var(--exclude); }\n#reader-download-progress { appearance:none; flex:1; min-width:32px; height:6px; border:0; border-radius:3px; overflow:hidden; background:var(--border); }\n#reader-download-progress::-webkit-progress-bar { background:var(--border); }\n#reader-download-progress::-webkit-progress-value { background:var(--focus); }\n#reader-download-progress::-moz-progress-bar { background:var(--focus); }\n#reader-download-cancel { flex:none; margin-inline-start:auto; min-height:28px; padding:3px 8px; font-size:12px; }\nbutton, summary, input, select { font:inherit; }\nbutton, summary, #reader-gallery {\n  border:1px solid var(--border);\n  border-radius:7px;\n  background:var(--subtle);\n  color:var(--text);\n  min-height:32px;\n  padding:5px 9px;\n  cursor:pointer;\n}\nbutton:hover:not(:disabled), summary:hover, #reader-gallery:hover { background:var(--hover); }\nbutton:disabled { opacity:.48; cursor:default; }\nbutton:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--focus, var(--accent)); outline-offset:2px; }\n#reader-auto-toggle[aria-pressed=\"true\"], details[open] > summary {\n  background:var(--selection, var(--hover));\n  border-color:var(--selection-border, var(--accent));\n}\n.reader-pagination button { min-width:32px; padding:0 7px; font-size:19px; line-height:1; }\n#reader-gallery { display:inline-flex; align-items:center; background:transparent; text-decoration:none; }\n#reader-start { background:var(--accent); border-color:var(--accent); color:var(--on-accent); box-shadow:0 4px 14px var(--shadow); }\n#reader-start:hover { background:var(--accent-hover); }\ndetails > summary { list-style:none; }\n.reader-settings {\n  position:absolute;\n  inset-block-start:calc(100% + var(--reader-gutter));\n  inset-inline-end:-1px;\n  width:var(--reader-side);\n  max-width:100%;\n  max-height:var(--reader-panel-height, 65dvh);\n  overflow-y:auto;\n  overscroll-behavior:contain;\n  scrollbar-width:thin;\n  padding:12px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n  box-shadow:0 6px 18px var(--shadow);\n}\n.reader-settings h2 { margin:0; font-size:15px; }\n.reader-settings section { border-top:1px solid var(--border); margin-top:10px; padding-top:9px; }\n.reader-settings h3 { margin:0 0 6px; font-size:13px; }\n.reader-settings label { display:flex; justify-content:space-between; align-items:center; min-height:32px; margin:3px 0; gap:8px; }\n.reader-settings input, .reader-settings select { width:108px; min-width:0; background:var(--subtle); color:var(--text); border:1px solid var(--border); padding:5px 6px; border-radius:6px; }\n.reader-settings input[type=\"checkbox\"], .reader-settings input[type=\"range\"] { accent-color:var(--accent); }\n.reader-settings input[type=\"checkbox\"] { width:16px; height:16px; }\n.reader-settings input[type=\"range\"] { width:100%; padding:0; margin:4px 0 8px; }\n.reader-hint, #reader-status { color:var(--muted); margin:6px 0 0; font-size:12px; }\n#reader-status:not(:empty) { color:var(--text); padding:7px 8px; border-radius:6px; background:var(--subtle); }\n#reader-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; overflow-anchor:none; }\n#reader-pages { display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; padding:8px 0; min-height:100%; overflow-anchor:none; }\nfigure { position:relative; flex-shrink:0; max-width:100%; margin:0; background:var(--surface); border-radius:3px; box-shadow:0 0 0 1px var(--border); overflow:hidden; overflow-anchor:none; }\nfigure > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }\nfigcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; color:var(--muted); background:var(--surface); font-size:11px; opacity:.8; z-index:1; pointer-events:none; }\n.placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:20px; color:var(--muted); text-align:center; }\n@media(min-width:960px) {\n  .reader-bar:has(details[open]) + #reader-scroll { margin-inline-end:calc(var(--reader-side) + 2 * var(--reader-gutter)); }\n}\n@media(max-width:520px) {\n  :host { --reader-gutter:8px; }\n  .reader-bar { gap:6px; padding:7px; }\n  .reader-heading { width:100%; }\n  .reader-heading h1 { font-size:14px; }\n  #reader-download { margin-inline-start:auto; }\n  .reader-transfer { gap:6px; }\n  button, summary, #reader-gallery { min-height:32px; padding:4px 7px; font-size:12px; }\n  .reader-actions, .reader-pagination { gap:4px; }\n  .reader-settings { inset-inline:-1px; width:auto; max-width:none; }\n}\n";
+const READER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --reader-gutter:12px;\n  --reader-side:296px;\n  position:fixed;\n  inset:0;\n  z-index:2147481000;\n  display:flex;\n  flex-direction:column;\n  background:var(--stage, var(--subtle));\n  color:var(--text);\n  font:13px/1.5 system-ui,\"Microsoft YaHei\",sans-serif;\n  text-align:left;\n}\n:host(.inactive) { inset:auto auto var(--reader-gutter) var(--reader-gutter); background:transparent; }\n* { box-sizing:border-box; } [hidden] { display:none !important; }\n.reader-bar {\n  position:relative;\n  z-index:2;\n  flex:none;\n  display:flex;\n  flex-wrap:wrap;\n  justify-content:space-between;\n  align-items:center;\n  gap:8px 16px;\n  margin:var(--reader-gutter) var(--reader-gutter) 0;\n  padding:8px 10px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n}\n.reader-heading, .reader-actions, .reader-pagination { display:flex; align-items:center; gap:6px; }\n.reader-heading, .reader-actions { flex-wrap:wrap; min-width:0; }\n.reader-heading h1 { margin:0; font-size:16px; font-weight:650; }\n#reader-progress { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }\n.reader-jump { display:flex; align-items:center; gap:4px; margin:0; }\n#reader-jump-page {\n  width:62px; height:32px; padding:4px 6px; text-align:center; font-variant-numeric:tabular-nums;\n  background:var(--subtle); color:var(--text); border:1px solid var(--border); border-radius:7px;\n}\n#reader-jump-page::placeholder { color:var(--muted); }\n#reader-jump-status:not(:empty) {\n  position:absolute; top:calc(100% + 6px); left:0; max-width:100%; padding:6px 10px;\n  border:1px solid var(--border); border-radius:7px; background:var(--surface); box-shadow:0 3px 9px var(--shadow);\n}\n#reader-download { display:inline-flex; align-items:center; gap:5px; margin-inline-start:6px; color:var(--include); white-space:nowrap; }\n.reader-transfer { flex:1 0 100%; min-width:0; display:flex; align-items:center; gap:10px; padding-top:7px; border-top:1px solid var(--border); }\n#reader-download-status { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }\n.reader-transfer[data-error] #reader-download-status { color:var(--exclude); }\n#reader-download-progress { appearance:none; flex:1; min-width:32px; height:6px; border:0; border-radius:3px; overflow:hidden; background:var(--border); }\n#reader-download-progress::-webkit-progress-bar { background:var(--border); }\n#reader-download-progress::-webkit-progress-value { background:var(--focus); }\n#reader-download-progress::-moz-progress-bar { background:var(--focus); }\n#reader-download-cancel { flex:none; margin-inline-start:auto; min-height:28px; padding:3px 8px; font-size:12px; }\nbutton, summary, input, select { font:inherit; }\nbutton, summary, #reader-gallery {\n  border:1px solid var(--border);\n  border-radius:7px;\n  background:var(--subtle);\n  color:var(--text);\n  min-height:32px;\n  padding:5px 9px;\n  cursor:pointer;\n}\nbutton:hover:not(:disabled), summary:hover, #reader-gallery:hover { background:var(--hover); }\nbutton:disabled { opacity:.48; cursor:default; }\nbutton:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible { outline:2px solid var(--focus, var(--accent)); outline-offset:2px; }\n#reader-auto-toggle[aria-pressed=\"true\"], details[open] > summary {\n  background:var(--selection, var(--hover));\n  border-color:var(--selection-border, var(--accent));\n}\n.reader-pagination button { min-width:32px; padding:0 7px; font-size:19px; line-height:1; }\n#reader-gallery { display:inline-flex; align-items:center; background:transparent; text-decoration:none; }\n#reader-start { background:var(--accent); border-color:var(--accent); color:var(--on-accent); box-shadow:0 4px 14px var(--shadow); }\n#reader-start:hover { background:var(--accent-hover); }\ndetails > summary { list-style:none; }\n.reader-settings {\n  position:absolute;\n  inset-block-start:calc(100% + var(--reader-gutter));\n  inset-inline-end:-1px;\n  width:var(--reader-side);\n  max-width:100%;\n  max-height:var(--reader-panel-height, 65dvh);\n  overflow-y:auto;\n  overscroll-behavior:contain;\n  scrollbar-width:thin;\n  padding:12px;\n  background:var(--surface);\n  border:1px solid var(--border);\n  border-radius:11px;\n  box-shadow:0 6px 18px var(--shadow);\n}\n.reader-settings h2 { margin:0; font-size:15px; }\n.reader-settings section { border-top:1px solid var(--border); margin-top:10px; padding-top:9px; }\n.reader-settings h3 { margin:0 0 6px; font-size:13px; }\n.reader-settings label { display:flex; justify-content:space-between; align-items:center; min-height:32px; margin:3px 0; gap:8px; }\n.reader-settings input, .reader-settings select { width:108px; min-width:0; background:var(--subtle); color:var(--text); border:1px solid var(--border); padding:5px 6px; border-radius:6px; }\n.reader-settings input[type=\"checkbox\"], .reader-settings input[type=\"range\"] { accent-color:var(--accent); }\n.reader-settings input[type=\"checkbox\"] { width:16px; height:16px; }\n.reader-settings input[type=\"range\"] { width:100%; padding:0; margin:4px 0 8px; }\n.reader-hint, #reader-status { color:var(--muted); margin:6px 0 0; font-size:12px; }\n#reader-status:not(:empty) { color:var(--text); padding:7px 8px; border-radius:6px; background:var(--subtle); }\n#reader-scroll { flex:1; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; overflow-anchor:none; }\n#reader-pages { display:flex; flex-direction:column; align-items:center; width:max-content; min-width:100%; padding:8px 0; min-height:100%; overflow-anchor:none; }\nfigure { position:relative; flex-shrink:0; max-width:100%; margin:0; background:var(--surface); border-radius:3px; box-shadow:0 0 0 1px var(--border); overflow:hidden; overflow-anchor:none; }\nfigure > img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }\n/* 保留缓存图片和占位尺寸，避免离屏动图参与绘制。 */\nfigure[data-offscreen] > img { display:none; }\nfigcaption { position:absolute; left:6px; top:6px; padding:2px 6px; border-radius:4px; color:var(--muted); background:var(--surface); font-size:11px; opacity:.8; z-index:1; pointer-events:none; }\n.placeholder { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:20px; color:var(--muted); text-align:center; }\n@media(min-width:960px) {\n  .reader-bar:has(details[open]) + #reader-scroll { margin-inline-end:calc(var(--reader-side) + 2 * var(--reader-gutter)); }\n}\n@media(max-width:520px) {\n  :host { --reader-gutter:8px; }\n  .reader-bar { gap:6px; padding:7px; }\n  .reader-heading { width:100%; }\n  .reader-heading { gap:4px; }\n  .reader-heading h1 { display:none; }\n  #reader-jump-page { width:54px; font-size:12px; }\n  #reader-download { margin-inline-start:auto; }\n  .reader-transfer { gap:6px; }\n  button, summary, #reader-gallery { min-height:32px; padding:4px 7px; font-size:12px; }\n  .reader-actions, .reader-pagination { gap:4px; }\n  .reader-settings { inset-inline:-1px; width:auto; max-width:none; }\n}\n";
 const COMMENTS_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host { display:block; margin:12px auto; max-width:100%; font:13px/1.5 system-ui,-apple-system,\"Segoe UI\",\"Microsoft YaHei\",sans-serif; text-align:left; }\n.comments-bar { box-sizing:border-box; display:flex; align-items:center; justify-content:space-between; gap:8px; padding:11px 13px; background:var(--surface); color:var(--text); border:1px solid var(--border); border-radius:12px; }\nh2 { margin:0; font-size:14px; }\nbutton { min-height:34px; padding:6px 11px; font:inherit; line-height:1.35; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:8px; cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--focus); }\nbutton:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }\n";
-const HOVER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --hover-top:min(72px, 12vh);\n  position:fixed; right:12px; top:var(--hover-top); width:320px; max-width:calc(100vw - 24px); z-index:2147482001;\n  color:var(--text); font:13px/1.55 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left;\n}\n:host([data-placement=\"bottom\"]) { top:auto; bottom:12px; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection {\n  display:flex; flex-direction:column; overflow:hidden; background:var(--surface);\n  border:1px solid var(--border); border-radius:12px; box-shadow:0 6px 16px var(--shadow);\n  max-height:calc(100vh - var(--hover-top) - 12px); max-height:calc(100dvh - var(--hover-top) - 12px);\n}\n:host([data-placement=\"bottom\"]) section { max-height:min(420px, 45vh); max-height:min(420px, 45dvh); }\nheader { display:flex; flex:none; align-items:start; gap:8px; padding:10px 12px; background:var(--subtle); border-bottom:1px solid var(--border); }\n.gallery-heading { flex:1; min-width:0; }\n.eyebrow { color:var(--muted); font-size:11px; font-weight:590; }\nh2 { margin:0; font-size:16px; line-height:1.35; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }\nbutton { flex:none; width:29px; min-height:29px; padding:0; font:18px/1 system-ui,sans-serif; color:var(--text); border:1px solid var(--border); border-radius:8px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--focus); }\nbutton:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }\n#hover-content { min-height:0; padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }\n#hover-tags { color:var(--muted); }\n.gallery-tags { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:5px 9px; align-items:baseline; margin:0; }\n.gallery-tags dt { font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:4px; min-width:0; margin:0; }\n.tag { max-width:100%; padding:1px 6px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); color:var(--text); font-size:12px; overflow-wrap:anywhere; }\n#hover-thumbnails { margin-top:10px; padding-top:8px; border-top:1px solid var(--border); }\n.thumbnail-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }\nh3 { margin:0; font-size:14px; }\n#hover-thumbnail-count { color:var(--muted); white-space:nowrap; }\n.thumbnails { display:grid; grid-template-columns:repeat(var(--thumbnail-columns), minmax(0, 1fr)); gap:5px; margin-top:7px; max-width:calc(var(--thumbnail-columns) * (var(--thumbnail-width) + 5px) - 5px); }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n";
+const HOVER_STYLE = ":host {\n  --text:#e9edf5; --muted:#b4bfd1; --surface:#232833; --stage:#171b24;\n  --subtle:#2b3242; --border:#414c60; --hover:#30394a;\n  --accent:#4866a4; --accent-hover:#516fae; --on-accent:#fff; --focus:#b8ccfa; --shadow:#0007;\n  --selection:#303e58; --selection-border:#687eab;\n  --include:#bcd0f5; --include-bg:#2d3a52; --include-border:#687eab; --include-solid:#4866a4;\n  --exclude:#f2b3c3; --exclude-bg:#452e3a; --exclude-border:#925a6a; --exclude-solid:#874653;\n  --or:#dbc4f2; --or-bg:#3e314c; --or-border:#88709d; --or-solid:#684e83;\n  color-scheme:dark;\n}\n:host([data-theme=light]) {\n  --text:#263249; --muted:#55637a; --surface:#fff; --stage:#edf1f7;\n  --subtle:#f2f5fa; --border:#d5dceb; --hover:#e7eefc;\n  --accent:#405d96; --accent-hover:#314b80; --on-accent:#fff; --focus:#3c5487; --shadow:#24334f20;\n  --selection:#e7eefc; --selection-border:#b4c3e0;\n  --include:#3c5487; --include-bg:#e7eefc; --include-border:#b4c3e0; --include-solid:#405d96;\n  --exclude:#8e3e54; --exclude-bg:#faebef; --exclude-border:#d9a5b3; --exclude-solid:#96485b;\n  --or:#6d4d88; --or-bg:#f0eaf7; --or-border:#c8b2de; --or-solid:#6d4d88;\n  color-scheme:light;\n}\n\n:host {\n  --hover-top:min(72px, 12vh);\n  position:fixed; right:12px; top:var(--hover-top); width:320px; max-width:calc(100vw - 24px); z-index:2147482001;\n  color:var(--text); font:13px/1.55 system-ui,\"Microsoft YaHei\",sans-serif; text-align:left;\n}\n:host([data-placement=\"bottom\"]) { top:auto; bottom:12px; }\n:host([hidden]) { display:none; }\n* { box-sizing:border-box; }\nsection {\n  display:flex; flex-direction:column; overflow:hidden; background:var(--surface);\n  border:1px solid var(--border); border-radius:12px; box-shadow:0 6px 16px var(--shadow);\n  max-height:calc(100vh - var(--hover-top) - 12px); max-height:calc(100dvh - var(--hover-top) - 12px);\n}\n:host([data-placement=\"bottom\"]) section { max-height:min(420px, 45vh); max-height:min(420px, 45dvh); }\nheader { display:flex; flex:none; align-items:start; gap:8px; padding:10px 12px; background:var(--subtle); border-bottom:1px solid var(--border); }\n.gallery-heading { flex:1; min-width:0; }\n.eyebrow { color:var(--muted); font-size:11px; font-weight:590; }\nh2 { margin:0; font-size:16px; line-height:1.35; overflow-wrap:anywhere; display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }\nbutton { flex:none; width:29px; min-height:29px; padding:0; font:18px/1 system-ui,sans-serif; color:var(--text); border:1px solid var(--border); border-radius:8px; background:var(--surface); cursor:pointer; }\nbutton:hover { background:var(--hover); border-color:var(--focus); }\nbutton:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }\n#hover-content { min-height:0; padding:10px 12px 12px; overflow-y:auto; overscroll-behavior:contain; scrollbar-width:thin; }\n#hover-tags { color:var(--muted); }\n#hover-groups:not(:empty) + #hover-status:not(:empty) { margin-top:8px; }\n.gallery-tags { display:grid; grid-template-columns:max-content minmax(0, 1fr); gap:5px 9px; align-items:baseline; margin:0; }\n.gallery-tags dt { font-size:12px; }\n.tags { display:flex; flex-wrap:wrap; gap:4px; min-width:0; margin:0; }\n.tag { max-width:100%; padding:1px 6px; border:1px solid var(--border); border-radius:5px; background:var(--subtle); color:var(--text); font-size:12px; overflow-wrap:anywhere; }\n#hover-thumbnails { margin-top:10px; padding-top:8px; border-top:1px solid var(--border); }\n.thumbnail-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; }\nh3 { margin:0; font-size:14px; }\n#hover-thumbnail-count { color:var(--muted); white-space:nowrap; }\n.thumbnails { display:grid; grid-template-columns:repeat(var(--thumbnail-columns), minmax(0, 1fr)); gap:5px; margin-top:7px; max-width:calc(var(--thumbnail-columns) * (var(--thumbnail-width) + 5px) - 5px); }\n.thumbnails > * { display:block; width:100%; height:auto; aspect-ratio:3/4; object-fit:contain; background:var(--subtle); border-radius:5px; }\n";
 const BRAND_ICON = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">\n  <rect x=\"4\" y=\"4\" width=\"56\" height=\"56\" rx=\"16\" fill=\"#EEE5F6\"/>\n  <path d=\"M11 19c8-3 15-2 21 3 6-5 13-6 21-3v28c-8-3-15-2-21 3-6-5-13-6-21-3Z\" fill=\"#FFFCFF\" stroke=\"#65477E\" stroke-width=\"3\" stroke-linejoin=\"round\"/>\n  <path d=\"M32 23v26\" fill=\"none\" stroke=\"#65477E\" stroke-width=\"3\"/>\n  <rect x=\"16\" y=\"25\" width=\"11\" height=\"13\" rx=\"3\" fill=\"#C9B2DD\"/>\n  <path d=\"M17 43h9\" fill=\"none\" stroke=\"#AD91C5\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n  <path d=\"M39 18h10v20l-5-4-5 4Z\" fill=\"#D66998\"/>\n  <path d=\"M39 43h8\" fill=\"none\" stroke=\"#AD91C5\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n</svg>";
 const DICTIONARY = 'eh-search-tool:dictionary:v1';
 const DICTIONARY_URL = 'https://raw.githubusercontent.com/EhTagTranslation/DatabaseReleases/master/db.text.json';

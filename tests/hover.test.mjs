@@ -37,6 +37,89 @@ function open(site = 'e-hentai.org', settings = {}, path = '/', html = '<table c
   return { dom, w, doc, tool, store, host, root, over, out, tick, calls };
 }
 
+function streamNextGallery(a) {
+  a.w.TextDecoder = TextDecoder;
+  const fetch = a.w.fetch;
+  let stream;
+  const body = new ReadableStream({ start(controller) { stream = controller; } });
+  a.w.fetch = async (url, options) => {
+    a.w.fetch = fetch;
+    a.calls.push({ url, ...options });
+    return { ok: true, url, body };
+  };
+  return stream;
+}
+
+test('search tags appear first, then the complete streamed tag list, then thumbnails with the latest settings', async () => {
+  const a = open('e-hentai.org', { hover: { delay: 0 } });
+  try {
+    a.doc.getElementById('inside').innerHTML = '<div class="gt" title="language:english">English</div>';
+    const stream = streamNextGallery(a);
+    a.over('first'); await a.tick(0);
+    assert.equal(a.root.querySelector('.tag').textContent, '英语');
+    const encoder = new TextEncoder();
+    const title = encoder.encode('<h1 id="gn">测试画廊</h1>');
+    stream.enqueue(title.slice(0, -6)); // Split the final Chinese character between chunks.
+    await flush();
+    stream.enqueue(title.slice(-6));
+    stream.enqueue(encoder.encode('<div id="taglist"><div id="td_language:chinese">中文</div>'));
+    await flush();
+    assert.equal(a.root.querySelector('.tag').title, 'language:english', 'A nested closing div does not end the tag list');
+    stream.enqueue(encoder.encode('<div class="gt" title="说明: 漫画"><a href="/tag/other:comic">漫画</a></div></div><script>'));
+    await flush();
+    assert.equal(a.root.getElementById('hover-title').textContent, '测试画廊');
+    assert.deepEqual([...a.root.querySelectorAll('.tag')].map(tag => tag.title), ['language:chinese', 'other:comic']);
+    assert.equal(a.root.getElementById('hover-thumbnails'), null);
+    assert.match(a.root.getElementById('hover-status').textContent, /缩略图/);
+    a.out('first'); a.over('first'); await a.tick(0);
+    assert.equal(a.calls.length, 1);
+    assert.equal(a.calls[0].signal.aborted, false);
+    a.tool.querySelector('[data-hover-group="other"]').click();
+    const rows = a.tool.getElementById('hover-thumbnail-rows');
+    rows.value = '1'; rows.dispatchEvent(new a.w.Event('change'));
+    stream.enqueue(encoder.encode('</script>' + thumbnailDetails.slice(details.length)));
+    stream.close(); await flush();
+    assert.equal(a.root.querySelectorAll('.tag').length, 1);
+    assert.equal(a.root.querySelectorAll('.thumbnails > *').length, 3);
+    assert.equal(a.root.getElementById('hover-status').textContent, '');
+    a.out('first'); a.over('first'); await a.tick(0);
+    assert.equal(a.calls.length, 1, 'Only the completed preview is cached');
+  } finally { a.dom.window.close(); }
+});
+
+test('losing the detail stream after the tags keeps them readable and allows a fresh request', async () => {
+  const a = open('exhentai.org', { hover: { delay: 0 } });
+  try {
+    const stream = streamNextGallery(a);
+    a.over('first'); await a.tick(0);
+    stream.enqueue(new TextEncoder().encode(details)); await flush();
+    a.out('first');
+    stream.error(new Error('connection lost')); await flush();
+    assert.equal(a.host.hidden, false);
+    assert.ok(a.root.querySelector('[title="language:chinese"]'));
+    assert.match(a.root.getElementById('hover-status').textContent, /重试/);
+    a.over('first'); await a.tick(0);
+    assert.equal(a.calls.length, 2);
+    assert.ok(a.root.querySelector('.thumbnails'));
+  } finally { a.dom.window.close(); }
+});
+
+test('a cancelled detail stream cannot add thumbnails to a different gallery', async () => {
+  const a = open('e-hentai.org', { hover: { delay: 0 } });
+  try {
+    const stream = streamNextGallery(a);
+    a.over('first'); await a.tick(0);
+    stream.enqueue(new TextEncoder().encode(details.replace('Example gallery', 'First gallery'))); await flush();
+    assert.equal(a.root.getElementById('hover-title').textContent, 'First gallery');
+    a.out('first'); a.over('second'); await a.tick(0);
+    assert.equal(a.calls[0].signal.aborted, true);
+    stream.enqueue(new TextEncoder().encode(thumbnailDetails.slice(details.length)));
+    stream.close(); await flush();
+    assert.equal(a.root.getElementById('hover-title').textContent, 'Example gallery');
+    assert.equal(a.root.getElementById('hover-thumbnails'), null);
+  } finally { a.dom.window.close(); }
+});
+
 for (const site of ['e-hentai.org', 'exhentai.org']) test(site + ': waits one second over the whole row, groups complete tags and reuses cache', async () => {
   const a = open(site);
   try {

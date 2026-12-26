@@ -20,6 +20,33 @@ const detail = `<h1 id="gn">示例画廊：标签预览</h1><div id="taglist"><d
 const thumbnail = '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="90"><rect width="60" height="90" fill="blue"/></svg>';
 const sprite = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="90"><rect width="60" height="90" fill="red"/><rect x="60" width="60" height="90" fill="#00ff00"/></svg>';
 
+// Playwright fulfills the fixture in one go. Hold the second chunk until the tags are visible.
+async function holdThumbnailMarkup(page) {
+  return page.evaluateHandle(() => {
+    const originalFetch = window.fetch;
+    let release;
+    window.fetch = async (...args) => {
+      const response = await originalFetch(...args);
+      if (!new URL(response.url).pathname.startsWith('/g/')) return response;
+      window.fetch = originalFetch;
+      const html = await response.text();
+      const split = html.indexOf('<div id="gdt">');
+      if (split < 0) throw new Error('Missing thumbnail fixture');
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(html.slice(0, split)));
+          release = () => {
+            controller.enqueue(encoder.encode(html.slice(split)));
+            controller.close();
+          };
+        }
+      }), { headers: response.headers });
+    };
+    return () => release();
+  });
+}
+
 async function waitForThumbnails(page, count) {
   await page.waitForFunction(expected => {
     const root = document.getElementById('eh-gallery-hover').shadowRoot;
@@ -75,10 +102,16 @@ try {
     const tool = page.locator('#eh-search-tool'), preview = page.locator('#eh-gallery-hover');
     await page.locator('#cover').hover(); await page.waitForTimeout(300); await page.mouse.move(900, 400); await page.waitForTimeout(800);
     assert.equal(requests, 0, 'Brief hover must not request gallery details');
+    const releaseMarkup = await holdThumbnailMarkup(page);
     await page.locator('#cover').hover();
-    await preview.locator('[title="language:chinese"]').waitFor();
+    await preview.locator('[title="other:comic"]').waitFor({ timeout: 5000 });
     assert.equal(requests, 1); assert.equal(await preview.locator('[title="language:chinese"]').textContent(), '中文');
     const thumbnails = preview.locator('#hover-thumbnails .thumbnails');
+    assert.equal(await thumbnails.locator(':scope > *').count(), 0);
+    assert.equal(thumbnailRequests.size, 0);
+    await page.mouse.move(900, 400);
+    await releaseMarkup.evaluate(release => release());
+    await releaseMarkup.dispose();
     await waitForThumbnails(page, 9);
     assert.deepEqual(await thumbnailLayout(thumbnails), { columns: 3, rows: 3, width: 60 });
     assert.equal(await preview.getAttribute('data-theme'), 'dark');
@@ -161,5 +194,5 @@ try {
     await context.close();
   }
   assert.deepEqual(errors, []);
-  console.log('Hover browser passed: EH/EX delay, cancellation, filtering, configurable staggered thumbnails, cache, persistence and mobile layout.');
+  console.log('Hover browser passed: EH/EX delay, cancellation, progressive tags, filtering, configurable staggered thumbnails, cache, persistence and mobile layout.');
 } finally { await browser.close(); }
